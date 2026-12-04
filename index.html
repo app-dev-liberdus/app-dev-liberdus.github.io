@@ -100,6 +100,11 @@
         </div>
       </header>
 
+      <section class="welcome-screen hidden" id="networkStartupError" aria-labelledby="networkStartupErrorTitle">
+        <h1 id="networkStartupErrorTitle">Network configuration unavailable</h1>
+        <p role="alert">Liberdus couldn't update the network configuration files. Refresh the app later to try again.</p>
+      </section>
+
       <div class="welcome-screen is-booting" id="welcomeScreen">
         <a href="https://liberdus.com" target="_blank" title="Visit Liberdus website" class="logo-link">
           <img src="./media/liberdus_logo_250.png" alt="Liberdus Logo" style="margin-bottom: 20px" />
@@ -306,8 +311,6 @@
         <div class="modal-content">
           <ul class="menu-list">
             <li class="menu-item" id="openInvite" data-icon="mail">Invite</li>
-            <li class="menu-item" id="openAssets" data-icon="assets">EVM Assets</li>
-            <li class="menu-item" id="openMultichain" data-icon="multichain">NEAR Assets</li>
             <li class="menu-item" id="openFarm" data-icon="trending-up">Farm</li>
             <li class="menu-item" id="openValidator" data-icon="shield">Validator</li>
             <li class="menu-item" id="openDao" data-icon="dao" style="display: none;">DAO</li>
@@ -706,6 +709,13 @@
                   <div class="message received chat-settings-preview-message">
                     <div class="message-content">Hey, can you read this comfortably?</div>
                     <div class="message-time">10:32</div>
+                    <div class="message-reactions" role="group" aria-label="Reactions">
+                      <span class="message-reaction-chip">👍</span>
+                      <span class="message-reaction-chip my-reaction">❤️</span>
+                      <span class="message-reaction-chip">🎉</span>
+                      <span class="message-reaction-chip">🙌</span>
+                      <span class="message-reaction-chip">😊</span>
+                    </div>
                   </div>
                   <div class="message sent chat-settings-preview-message">
                     <div class="message-content">This is the size chats will use.</div>
@@ -1300,7 +1310,7 @@
               </div>
               <div class="form-group" id="localFileGroup">
                 <label for="importFile">Select File</label>
-                <input type="file" id="importFile" class="form-control" accept=".json,application/json" />
+                <input type="file" id="importFile" class="form-control" accept=".json,application/json" aria-describedby="restoreFileStatus" />
               </div>
               <div class="form-group" id="googleDriveFileGroup" style="display: none;">
                 <label>Google Drive File</label>
@@ -1310,10 +1320,10 @@
                   <button type="button" id="clearGoogleDriveFile" class="btn btn--text">Clear</button>
                 </div>
               </div>
-              <div class="form-group">
+              <div class="form-group" id="restoreFilePasswordGroup" hidden>
                 <label for="importPassword">
                   File Password
-                  <span id="importPasswordRequired" style="color: var(--danger-color); display: none;">required</span>
+                  <span style="color: var(--danger-color);">required</span>
                 </label>
                 <input
                   type="password"
@@ -1329,6 +1339,7 @@
                 </label>
               </div>
 
+              <div id="restoreFileStatus" role="status" aria-live="polite"></div>
               <div class="form-group" id="backupAccountLockGroup" style="display: none;">
                 <label for="backupAccountLock">Backup Account Password</label>
                 <input
@@ -1339,7 +1350,7 @@
                 />
               </div>
               <div class="form-actions">
-                <button type="submit" id="restoreSubmitButton" class="btn btn--primary btn--pill btn--full" disabled>Load Account</button>
+                <button type="submit" id="restoreSubmitButton" class="btn btn--primary btn--pill btn--full" disabled>Restore</button>
               </div>
               <div class="form-group">
                 <label>
@@ -1372,6 +1383,17 @@
         </div>
         <a class="last-item" href="#"> </a>
       </div>
+
+      <dialog id="restoreReviewDialog" aria-labelledby="restoreReviewTitle">
+        <h2 id="restoreReviewTitle">Review Google Drive restore</h2>
+        <p id="restoreReviewSummary"></p>
+        <p>These records will be skipped.</p>
+        <ul id="restoreSkippedRecords"></ul>
+        <form method="dialog" class="form-actions">
+          <button value="cancel" class="btn btn--secondary btn--pill" autofocus>Cancel</button>
+          <button value="restore" class="btn btn--primary btn--pill" id="confirmPartialRestore"></button>
+        </form>
+      </dialog>
 
       <!-- Google Drive File Picker Modal -->
       <div class="modal fixed-header" id="googleDrivePickerModal">
@@ -1931,7 +1953,7 @@
         <a class="last-item" href="#"> </a>
       </div>
 
-      <!-- Send from the wallet by username or to the current chat recipient. -->
+      <!-- Send from the wallet by username or address, or to the current chat recipient. -->
       <div class="modal fixed-header" id="nearIntentsSendModal">
         <div class="modal-header">
           <button class="back-button" id="closeNearIntentsSendModal"></button>
@@ -1940,18 +1962,23 @@
         <div class="modal-content">
           <div class="multichain-screen multichain-swap" id="chatSendForm">
             <section id="chatSendRecipientGroup" hidden>
-              <label class="multichain-swap-label" for="chatSendRecipient">Username</label>
+              <label class="multichain-swap-label" for="chatSendRecipient">Recipient</label>
               <div class="contact-autocomplete-field">
                 <div class="chat-send-recipient-line">
-                  <input type="text" id="chatSendRecipient" class="form-control" placeholder="Enter username"
-                    autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="chatSendRecipientStatus" />
+                  <input type="text" id="chatSendRecipient" class="form-control" placeholder="Username or address"
+                    autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="chatSendRecipientFeedback" />
                   <button type="button" id="chatSendUploadQR" class="icon-button qr-upload-icon" title="Upload QR Code" aria-label="Upload QR Code"></button>
                   <button type="button" id="chatSendScanQR" class="icon-button qr-scan-icon" title="Scan QR Code" aria-label="Scan QR Code"></button>
                   <input type="file" id="chatSendQRFile" accept="image/*" hidden />
                 </div>
                 <div id="chatSendRecipientSuggestions" class="contact-autocomplete-list" aria-label="Saved contacts" hidden></div>
               </div>
-              <div class="multichain-status" id="chatSendRecipientStatus" role="status" hidden></div>
+              <div id="chatSendRecipientFeedback">
+                <p class="chat-send-recipient-hint" id="chatSendRecipientHint" hidden>
+                  Send to a username to include an optional note. Username sends include a Liberdus Intents payment message.
+                </p>
+                <div class="multichain-status" id="chatSendRecipientStatus" role="status" hidden></div>
+              </div>
             </section>
 
             <section class="multichain-swap-leg">
@@ -1973,10 +2000,10 @@
               </div>
             </section>
 
-            <!-- Most payments carry no note, so it starts as one quiet row. -->
             <button type="button" class="chat-send-note-toggle" id="chatSendNoteToggle">Add a note</button>
+            <label class="multichain-swap-label chat-send-note-label" id="chatSendNoteLabel" for="chatSendNote" hidden>Note (optional)</label>
             <textarea class="form-control chat-send-note" id="chatSendNote" rows="2" maxlength="140"
-              autocomplete="off" aria-label="Note" placeholder="What is it for?" hidden></textarea>
+              autocomplete="off" aria-labelledby="chatSendNoteLabel" placeholder="What is it for?" hidden></textarea>
 
             <button class="btn btn--primary btn--pill btn--full" id="chatSendButton" disabled>Review payment</button>
             <div class="multichain-quote-note chat-send-costs">
@@ -2010,16 +2037,12 @@
           <button class="back-button" id="closeMultichainTokenPickerModal"></button>
           <div class="modal-title" id="multichainTokenPickerTitle">Choose a token</div>
         </div>
-        <div class="modal-content">
-          <div class="multichain-picker">
-            <div class="search-bar multichain-picker-search">
-              <span class="search-icon"></span>
-              <input type="search" id="multichainTokenSearch" class="search-input" placeholder="Search by name or network"
-                autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" />
-            </div>
-            <div id="multichainTokenResults"></div>
-          </div>
+        <div class="search-bar multichain-picker-search">
+          <span class="search-icon"></span>
+          <input type="search" id="multichainTokenSearch" class="search-input" placeholder="Search by name or network"
+            autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" />
         </div>
+        <div class="modal-content multichain-picker-results" id="multichainTokenResults"></div>
         <a class="last-item" href="#"> </a>
       </div>
 

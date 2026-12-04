@@ -13,6 +13,7 @@ import {
   BUTTON_COOLDOWN_MS,
   PaymentQR,
   QRImageDecoder,
+  isValidEthereumAddress,
   WalletUsdValuation,
   escapeHtml,
   openModal,
@@ -63,7 +64,6 @@ const DEFAULT_NEAR_ARCHIVAL_RPC_URLS = Object.freeze([
   'https://archival-rpc.mainnet.near.org',
 ]);
 const DEFAULT_ONECLICK_BASE_URL = 'https://1click.chaindefuser.com/v0';
-const DEFAULT_BRIDGE_RPC_URL = 'https://bridge.chaindefuser.com/rpc';
 const DEFAULT_SOLVER_RELAY_URL = 'https://solver-relay-v2.chaindefuser.com/rpc';
 
 const INTENTS_REQUEST_TIMEOUT_MS = 20_000;
@@ -101,10 +101,6 @@ export function getNearArchivalRpcUrls() {
 
 export function getOneClickBaseUrl() {
   return (overrideList('LIBERDUS_ONECLICK_BASE_URL') || [DEFAULT_ONECLICK_BASE_URL])[0];
-}
-
-export function getBridgeRpcUrl() {
-  return (overrideList('LIBERDUS_INTENTS_BRIDGE_URL') || [DEFAULT_BRIDGE_RPC_URL])[0];
 }
 
 export function getSolverRelayUrl() {
@@ -369,102 +365,6 @@ export function fetchIntentsTokens({ baseUrl = null } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Deposits.
-//
-// The bridge derives a deposit address per (account, chain) and credits the
-// intents balance once the transfer confirms on the origin chain. The address
-// is stable: asking twice returns the same one, so it can be shown and reused
-// like any receive address.
-// ---------------------------------------------------------------------------
-
-let bridgeRequestId = 0;
-
-async function bridgeRpc(method, params) {
-  const url = getBridgeRpcUrl();
-  const id = ++bridgeRequestId;
-  const body = await fetchJson(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id, method, params: [params ?? {}] }),
-  });
-  // The bridge reports failures as a plain string in `error`, not an object.
-  if (body?.error) {
-    const message = typeof body.error === 'string'
-      ? body.error
-      : body.error.message || 'The deposit service rejected the request';
-    throw new IntentsError(message, 'BRIDGE_ERROR', { error: body.error, method });
-  }
-  if (!body?.result) {
-    throw new IntentsError(`${method} returned no result`, 'INVALID_BRIDGE_RESPONSE', { body });
-  }
-  return body.result;
-}
-
-/**
- * Every asset the bridge can move, with the per-token deposit and withdrawal
- * minimums. Those minimums are not advisory: a deposit below one is not
- * credited, so the UI has to state them before someone sends funds.
- */
-export async function fetchBridgeTokens() {
-  const result = await bridgeRpc('supported_tokens', {});
-  return Array.isArray(result?.tokens) ? result.tokens : [];
-}
-
-/** The chain part of a defuse asset identifier, e.g. "btc:mainnet:native" -> "btc:mainnet". */
-export function bridgeChainOf(defuseAssetIdentifier) {
-  const parts = String(defuseAssetIdentifier || '').split(':');
-  return parts.length >= 2 ? `${parts[0]}:${parts[1]}` : null;
-}
-
-/**
- * A deposit address for one chain.
- *
- * Some chains (Stellar among them) share one address and tell depositors apart
- * by memo. The service refuses a plain request for those, so the refusal is
- * used as the signal to ask again in MEMO mode rather than guessing per chain.
- * A memo in the result is mandatory for the depositor -- funds sent without it
- * are not credited.
- */
-export async function requestDepositAddress(accountId, chain) {
-  if (!accountId) throw new IntentsError('A deposit address needs an account id', 'MISSING_ACCOUNT');
-  if (!chain) throw new IntentsError('A deposit address needs a chain', 'MISSING_CHAIN');
-
-  let result;
-  try {
-    result = await bridgeRpc('deposit_address', { account_id: accountId, chain });
-  } catch (error) {
-    if (error instanceof IntentsError && /memo/i.test(error.message)) {
-      result = await bridgeRpc('deposit_address', {
-        account_id: accountId,
-        chain,
-        deposit_mode: 'MEMO',
-      });
-    } else {
-      throw error;
-    }
-  }
-
-  if (!result?.address) {
-    throw new IntentsError('The deposit service returned no address', 'INVALID_BRIDGE_RESPONSE', { result });
-  }
-  return {
-    address: String(result.address),
-    chain: String(result.chain || chain),
-    memo: result.memo ? String(result.memo) : null,
-  };
-}
-
-/** Deposits the bridge has seen for this account and chain, newest first. */
-export async function fetchRecentDeposits(accountId, chain, { limit = 20 } = {}) {
-  const result = await bridgeRpc('recent_deposits', {
-    account_id: accountId,
-    chain,
-    limit,
-  });
-  return Array.isArray(result?.deposits) ? result.deposits : [];
-}
-
-// ---------------------------------------------------------------------------
 // Publishing.
 //
 // A signed intent still has to reach the verifier, and calling execute_intents
@@ -486,6 +386,9 @@ async function solverRelayRpc(method, params) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id, method, params: [params ?? {}] }),
   });
+  if (body?.id !== id) {
+    throw new IntentsError('The solver relay response did not match the request', 'INVALID_RELAY_RESPONSE');
+  }
   if (body?.error) {
     const message = typeof body.error === 'string'
       ? body.error
@@ -508,26 +411,30 @@ export async function publishIntent(signedPayload, { quoteHashes = null } = {}) 
   });
 
   if (result?.status !== 'OK') {
-    throw new IntentsError(
-      result?.reason || result?.message || 'The solver relay did not accept the intent',
-      'INTENT_REJECTED',
-      { result },
-    );
+    const reason = typeof result?.reason === 'string' ? result.reason.trim() : '';
+    // An "already processed" reply does not establish that this send failed.
+    if (result?.status === 'FAILED' && reason && reason.toLowerCase() !== 'already processed') {
+      throw new IntentsError(reason, 'INTENT_REJECTED', { result });
+    }
+    throw new IntentsError('The solver relay returned an unconfirmed publish result', 'INVALID_RELAY_RESPONSE', { result });
   }
-  if (!result.intent_hash) {
-    throw new IntentsError('The solver relay returned no intent hash', 'INVALID_RELAY_RESPONSE', { result });
+  const intentHash = typeof result.intent_hash === 'string' ? result.intent_hash.trim() : '';
+  if (!intentHash) {
+    throw new IntentsError('The solver relay returned no valid intent hash', 'INVALID_RELAY_RESPONSE', { result });
   }
-  return String(result.intent_hash);
+  return intentHash;
 }
 
 /** PENDING until the relayer lands it, then SETTLED with the NEAR transaction. */
 export async function getIntentStatus(intentHash) {
   const result = await solverRelayRpc('get_status', { intent_hash: intentHash });
-  return {
-    status: String(result?.status || 'UNKNOWN'),
-    transactionHash: result?.data?.hash ? String(result.data.hash) : null,
-    raw: result,
-  };
+  const status = result?.status;
+  const hash = result?.data?.hash;
+  const transactionHash = typeof hash === 'string' ? hash.trim() || null : null;
+  if (typeof status !== 'string' || !status.trim() || (status === 'SETTLED' && !transactionHash)) {
+    throw new IntentsError('The solver relay returned an incomplete or invalid settlement result', 'INVALID_RELAY_RESPONSE');
+  }
+  return { status, transactionHash, raw: result };
 }
 
 /**
@@ -1792,17 +1699,21 @@ export class IntentsTransferService {
     }
   }
 
-  /**
-   * Publish, then wait for the relayer to land it.
-   *
-   * The only call in this file with consequences.
-   */
-  async send(prepared, secretKey, { waitMs = 60_000 } = {}) {
+  /** Simulate and publish the transfer, then wait for settlement. */
+  async send(prepared, secretKey, { waitMs = 60_000, beforePublish } = {}) {
     const signed = await this.sign(prepared, secretKey);
+    const check = await this.simulate(signed);
+    if (!check.ok) {
+      throw new IntentsTransferError(`This payment would fail: ${check.reason}`, 'WOULD_FAIL', { reason: check.reason });
+    }
+    beforePublish?.();
+    const initiatedAt = Date.now();
     const intentHash = await publishIntent(signed);
-    const settlement = await waitForIntentSettlement(intentHash, { timeoutMs: waitMs });
+    const settlement = await waitForIntentSettlement(intentHash, { timeoutMs: waitMs })
+      .catch(() => ({ status: 'TIMED_OUT', transactionHash: null }));
     return {
       intentHash,
+      initiatedAt,
       status: settlement.status,
       transactionHash: settlement.transactionHash,
       settled: settlement.status === 'SETTLED',
@@ -1812,17 +1723,25 @@ export class IntentsTransferService {
 
 export const intentsTransfers = new IntentsTransferService();
 
-// === Deposit addresses and history ===
+// === Deposit addresses ===
 
-// Funding an intents account from another chain.
+// Funding an intents account from another chain, through 1Click.
 //
-// The bridge derives one deposit address per (account, chain) and credits the
-// intents balance once the transfer confirms. Sending BTC to that address is
-// the whole deposit: no NEAR, no signature, no transaction from this client.
+// Deposits used to come from the bridge's JSON-RPC (bridge.chaindefuser.com),
+// which handed out one stable address per account and chain. That service
+// was shut down in November 2026 and now answers 403 to everything; 1Click's
+// stable multichain addresses (ANY_INPUT) are kept for authorized partners.
+//
+// What any client can still get is a quote: asset X on its own chain into the
+// same asset X inside intents, credited to this account. FLEX_INPUT takes any
+// amount at or above the quoted one, so quoting the smallest amount the bridge
+// accepts turns the quote into a deposit address with a minimum. It has a
+// lifetime rather than living forever, and refunds go back to the same intents
+// account, so a late or short deposit still lands with the person.
 //
 // Two rules the UI cannot soften, because breaking either loses the money:
 //
-//   - A deposit below the token's min_deposit_amount is not credited.
+//   - A deposit below the minimum is not credited.
 //   - On a memo chain, a transfer without the memo is not credited.
 //
 // So both are part of the deposit target rather than presentational extras,
@@ -1830,143 +1749,256 @@ export const intentsTransfers = new IntentsTransferService();
 // background balance refresh, this is an explicit action whose failure the
 // person must see before they send funds anywhere.
 
-const BRIDGE_TOKEN_TTL_MS = 300_000;
+// How long a new address is asked to stay open. 1Click keeps the address a
+// few days past this, but this is the time it promises to credit by.
+const DEPOSIT_ADDRESS_LIFETIME_MS = 7 * 24 * 60 * 60_000;
+// An address this close to its end is not handed out again: a Bitcoin
+// transfer can take hours to confirm.
+const DEPOSIT_ADDRESS_REUSE_MARGIN_MS = 24 * 60 * 60_000;
 
-// The bridge names chains as "<family>:<network>", and every EVM chain shares
-// the "eth" family: Base is eth:8453, BNB Chain is eth:56. Naming them by the
-// family alone would label ten different chains "Ethereum" and invite someone
-// to send Base funds to a mainnet address, so the key is the whole chain id.
-//
-// Unmapped chains fall back to the raw id rather than a guess. "eth:36900" is
-// unhelpful, but it is not wrong, and on this screen being wrong loses money.
-const BRIDGE_CHAIN_NAMES = Object.freeze({
-  'btc:mainnet': 'Bitcoin', 'sol:mainnet': 'Solana', 'near:mainnet': 'NEAR',
-  'eth:1': 'Ethereum', 'eth:8453': 'Base', 'eth:42161': 'Arbitrum', 'eth:10': 'Optimism',
-  'eth:56': 'BNB Chain', 'eth:137': 'Polygon', 'eth:100': 'Gnosis', 'eth:43114': 'Avalanche',
-  'eth:534352': 'Scroll', 'eth:196': 'X Layer', 'eth:143': 'Monad', 'eth:80094': 'Berachain',
-  'eth:9745': 'Plasma',
-  'doge:mainnet': 'Dogecoin', 'ltc:mainnet': 'Litecoin', 'bch:mainnet': 'Bitcoin Cash',
-  'dash:mainnet': 'Dash', 'zec:mainnet': 'Zcash', 'xrp:mainnet': 'XRP Ledger',
-  'ton:mainnet': 'TON', 'tron:mainnet': 'Tron', 'sui:mainnet': 'Sui', 'aptos:mainnet': 'Aptos',
-  'stellar:mainnet': 'Stellar', 'cardano:mainnet': 'Cardano', 'starknet:mainnet': 'Starknet',
-  'aleo:mainnet': 'Aleo', 'movement:mainnet': 'Movement', 'fogo:mainnet': 'Fogo',
-  'hypercore:mainnet': 'Hypercore',
+// The asset a deposit has to start from, when it is not the asset credited.
+// Inverse of DEPOSIT_CREDITS below: receiving "BTC" credits nBTC, which is
+// funded from Bitcoin. 1Click converts btc.omft.near to nBTC at par.
+const DEPOSIT_ORIGINS = Object.freeze({
+  'nep141:nbtc.bridge.near': 'nep141:btc.omft.near',
 });
 
-export function bridgeChainDisplayName(chain) {
-  return BRIDGE_CHAIN_NAMES[chain] || chain || 'Unknown';
+/** The asset sent on its own chain to fund `assetId`. */
+export function depositOriginOf(assetId) {
+  return DEPOSIT_ORIGINS[assetId] || assetId;
+}
+
+// 1Click keeps retired tokens in its list, renamed "USDT(DEPRECATED)", and
+// refuses to quote them.
+const isRetiredToken = (token) => /\(DEPRECATED\)/i.test(String(token?.symbol || ''));
+
+/** The quote body that asks for a deposit address into `recipient`'s own account. */
+export function depositQuoteRequest({
+  accountId,
+  originAsset,
+  destinationAsset,
+  amount = '1',
+  deadline,
+  memo = false,
+  dry = false,
+}) {
+  const request = {
+    dry,
+    swapType: 'FLEX_INPUT',
+    slippageTolerance: 0,
+    originAsset,
+    depositType: 'ORIGIN_CHAIN',
+    destinationAsset,
+    amount: String(amount),
+    refundTo: accountId,
+    refundType: 'INTENTS',
+    recipient: accountId,
+    recipientType: 'INTENTS',
+    deadline,
+  };
+  if (memo) request.depositMode = 'MEMO';
+  return request;
+}
+
+/**
+ * A live deposit address for `assetId`, credited to `accountId`.
+ *
+ * Asked first for any amount. When the bridge has a floor it says so -- "try
+ * at least 6400" -- and that floor is asked for instead, which makes it the
+ * minimum the address accepts. A chain that needs a memo (Stellar) refuses a
+ * plain request, and that refusal is the signal to ask in MEMO mode rather
+ * than keeping a per-chain list.
+ */
+export async function requestDepositQuote({
+  accountId,
+  assetId,
+  now = Date.now(),
+  quote = requestSwapQuote,
+}) {
+  if (!accountId) throw new IntentsError('A deposit address needs an account id', 'MISSING_ACCOUNT');
+  if (!assetId) throw new IntentsError('A deposit address needs an asset', 'MISSING_ASSET');
+
+  const deadline = new Date(now + DEPOSIT_ADDRESS_LIFETIME_MS).toISOString();
+  const base = { accountId, originAsset: depositOriginOf(assetId), destinationAsset: assetId, deadline };
+  let memo = false;
+  let amount = '1';
+  let response = null;
+  for (let attempt = 0; attempt < 3 && !response; attempt += 1) {
+    try {
+      response = await quote(depositQuoteRequest({ ...base, amount, memo }));
+    } catch (error) {
+      const message = String(error?.message || '');
+      const floor = /try at least (\d+)/i.exec(message)?.[1];
+      if (!memo && /depositMode/i.test(message)) {
+        memo = true;
+      } else if (floor && floor !== amount) {
+        amount = floor;
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  const result = response?.quote;
+  if (!result?.depositAddress) {
+    throw new IntentsError('The deposit service returned no address', 'INVALID_DEPOSIT_QUOTE', { response });
+  }
+  if (memo && !result.depositMemo) {
+    throw new IntentsError('The deposit service returned no memo', 'INVALID_DEPOSIT_QUOTE', { response });
+  }
+  return {
+    address: String(result.depositAddress),
+    memo: result.depositMemo ? String(result.depositMemo) : null,
+    minDepositRaw: String(result.minAmountIn ?? amount),
+    // The earlier of the two: ours is when refunds begin, 1Click's when the
+    // address goes cold.
+    expiresAt: Math.min(Date.parse(deadline), Date.parse(result.deadline) || Infinity),
+  };
 }
 
 export class IntentsDepositService {
-  constructor({ bridgeTokenTtlMs = BRIDGE_TOKEN_TTL_MS } = {}) {
-    this.bridgeTokenTtlMs = bridgeTokenTtlMs;
-    this.bridgeTokens = [];
-    this.bridgeTokensFetchedAt = 0;
-    this.addresses = new Map();
+  constructor({
+    catalog = null,
+    activity = null,
+    quote = requestSwapQuote,
+    fetchStatus = getSwapStatus,
+  } = {}) {
+    // Resolved on use: both singletons are declared further down this module.
+    this.catalog = catalog;
+    this.activity = activity;
+    this.quote = quote;
+    this.fetchStatus = fetchStatus;
   }
 
-  reset() {
-    this.addresses.clear();
+  getCatalog() { return this.catalog || intentsAssets; }
+  getActivity() { return this.activity || intentsActivity; }
+
+  reset() {}
+
+  /** The asset list deposits are offered from -- the same 1Click catalog. */
+  load({ force = false } = {}) {
+    return this.getCatalog().loadTokens({ force });
   }
 
-  async loadBridgeTokens({ force = false } = {}) {
-    const now = Date.now();
-    if (!force && this.bridgeTokens.length && now - this.bridgeTokensFetchedAt < this.bridgeTokenTtlMs) {
-      return this.bridgeTokens;
-    }
-    const tokens = await fetchBridgeTokens();
-    if (!tokens.length) {
-      throw new TypeError('The deposit service listed no supported tokens');
-    }
-    this.bridgeTokens = tokens;
-    this.bridgeTokensFetchedAt = now;
-    return this.bridgeTokens;
+  token(assetId) {
+    return this.getCatalog().tokens.find((entry) => entry.assetId === assetId) || null;
+  }
+
+  /** Whether an asset can be funded from its own chain at all. */
+  isDepositable(assetId) {
+    const credited = this.token(assetId);
+    const origin = this.token(depositOriginOf(assetId));
+    return Boolean(credited && origin && origin.blockchain && !isRetiredToken(origin));
   }
 
   /**
-   * What it takes to fund one asset: which chain to send on, and the smallest
-   * amount that will actually arrive.
-   *
-   * Several intents assets share a chain -- every SPL token deposits to the
-   * same Solana address -- so the chain alone does not identify what gets
-   * credited. `siblings` counts the other tokens the bridge carries on this
-   * chain under the same name, which is what makes a deposit ambiguous.
+   * What it takes to fund one asset: which chain to send on, and in what
+   * units. The minimum and the address come with the quote.
    */
   describeDepositTarget(assetId) {
-    const token = this.bridgeTokens.find((entry) => entry.intents_token_id === assetId);
-    if (!token) return null;
-
-    const chain = bridgeChainOf(token.defuse_asset_identifier);
-    const decimals = Number.isInteger(token.decimals) ? token.decimals : 18;
-    const siblings = this.bridgeTokens.filter((entry) => (
-      entry.intents_token_id !== assetId
-      && entry.asset_name === token.asset_name
-      && bridgeChainOf(entry.defuse_asset_identifier) === chain
-    )).length;
-
-    return Object.freeze({
+    if (!this.isDepositable(assetId)) return null;
+    const origin = this.token(depositOriginOf(assetId));
+    const blockchain = String(origin.blockchain).toLowerCase();
+    return {
       assetId,
-      chain,
-      chainName: bridgeChainDisplayName(chain),
-      assetName: token.asset_name || null,
-      decimals,
-      minDepositRaw: String(token.min_deposit_amount ?? '0'),
-      minDeposit: formatUnits(token.min_deposit_amount ?? 0, decimals),
-      minWithdrawalRaw: String(token.min_withdrawal_amount ?? '0'),
-      minWithdrawal: formatUnits(token.min_withdrawal_amount ?? 0, decimals),
-      withdrawalFeeRaw: String(token.withdrawal_fee ?? '0'),
-      withdrawalFee: formatUnits(token.withdrawal_fee ?? 0, decimals),
-      siblings,
-    });
+      originAssetId: origin.assetId,
+      chain: blockchain,
+      chainName: chainDisplayName(blockchain),
+      assetName: origin.symbol || null,
+      decimals: Number.isInteger(origin.decimals) ? origin.decimals : 18,
+    };
   }
 
-  /** Whether the bridge takes deposits of this asset at all. */
-  isDepositable(assetId) {
-    return Boolean(this.describeDepositTarget(assetId)?.chain);
-  }
-
-  /** Chains this account can be funded on at all. */
-  listDepositChains() {
-    const chains = new Map();
-    for (const token of this.bridgeTokens) {
-      const chain = bridgeChainOf(token.defuse_asset_identifier);
-      if (!chain || chains.has(chain)) continue;
-      chains.set(chain, {
-        chain,
-        chainName: bridgeChainDisplayName(chain),
-      });
+  /**
+   * An address from an earlier visit that can still take a deposit: open for
+   * at least another day, and with nothing sent to it yet. One that has been
+   * used is finished -- the next deposit gets its own.
+   */
+  async reusableAddress(assetId, now) {
+    const activity = this.getActivity();
+    const order = activity.getOrders().find((entry) => (
+      entry.kind === 'deposit'
+      && entry.assetId === assetId
+      && entry.depositAddress
+      && (entry.phase || 'PENDING_DEPOSIT') === 'PENDING_DEPOSIT'
+      && Number(entry.expiresAt) - now > DEPOSIT_ADDRESS_REUSE_MARGIN_MS
+    ));
+    if (!order) return null;
+    try {
+      const response = await this.fetchStatus(order.depositAddress, order.depositMemo || null);
+      if (response?.status && response.status !== 'PENDING_DEPOSIT') {
+        activity.updateOrder(order.id, depositOrderPatch(order, response));
+        return null;
+      }
+    } catch {
+      // Unknown is not "used": a refund from a reused address still lands in
+      // this account.
     }
-    return Object.freeze([...chains.values()]);
+    return order;
   }
 
   /**
    * The address to send to, plus everything that must be said alongside it.
    *
-   * Addresses are stable per account and chain, so they are cached and reused
-   * the way a receive address is.
+   * Each address is recorded as a deposit order with this account's saved
+   * state, so it is reused until it is spent or about to expire, and so the
+   * deposit can be followed into Activity once 1Click sees it.
    */
-  async requestDepositTarget(accountId, assetId, { force = false } = {}) {
-    await this.loadBridgeTokens();
+  async requestDepositTarget(accountId, assetId, { force = false, now = Date.now() } = {}) {
+    await this.load();
 
     const target = this.describeDepositTarget(assetId);
-    if (!target?.chain) {
-      throw new Error(`The deposit service does not carry ${assetId}`);
+    if (!target) {
+      throw new IntentsError('This asset cannot be deposited right now', 'NOT_DEPOSITABLE', { assetId });
     }
 
-    const cacheKey = `${accountId}|${target.chain}`;
-    if (!force && this.addresses.has(cacheKey)) {
-      return Object.freeze({ ...target, ...this.addresses.get(cacheKey) });
-    }
+    const existing = force ? null : await this.reusableAddress(assetId, now);
+    if (existing) return Object.freeze(depositTargetFrom(target, existing));
 
-    const address = await requestDepositAddress(accountId, target.chain);
-    this.addresses.set(cacheKey, address);
-    return Object.freeze({ ...target, ...address });
+    const quote = await requestDepositQuote({ accountId, assetId, now, quote: this.quote });
+    const order = {
+      kind: 'deposit',
+      assetId,
+      originAssetId: target.originAssetId,
+      blockchain: target.chain,
+      depositAddress: quote.address,
+      depositMemo: quote.memo,
+      minDepositRaw: quote.minDepositRaw,
+      decimals: target.decimals,
+      expiresAt: quote.expiresAt,
+      phase: 'PENDING_DEPOSIT',
+    };
+    const id = this.getActivity().recordOrder(order);
+    return Object.freeze(depositTargetFrom(target, { ...order, id }));
   }
+}
 
-  /** Deposits the bridge has seen, newest first, for the pending-state UI. */
-  async listRecentDeposits(accountId, chain, options = {}) {
-    return fetchRecentDeposits(accountId, chain, options);
+function depositTargetFrom(target, order) {
+  // 1Click quotes "1" (one base unit) where the bridge has no floor; that is
+  // no minimum worth stating.
+  let minDepositRaw = String(order.minDepositRaw || '0');
+  if (!/^\d+$/.test(minDepositRaw) || BigInt(minDepositRaw) <= 1n) minDepositRaw = '0';
+  return {
+    ...target,
+    address: order.depositAddress,
+    memo: order.depositMemo || null,
+    minDepositRaw,
+    minDeposit: formatUnits(minDepositRaw, target.decimals),
+    expiresAt: Number(order.expiresAt) || null,
+  };
+}
+
+/** What a 1Click status answer changes on a deposit order. */
+export function depositOrderPatch(order, response) {
+  const details = response?.swapDetails || {};
+  const patch = { phase: String(response?.status || order.phase || 'PENDING_DEPOSIT') };
+  patch.status = orderStatusFrom(response?.status);
+  const amount = details.amountOutFormatted || details.depositedAmountFormatted || details.amountInFormatted;
+  if (amount) patch.amount = String(amount);
+  if (!order.depositedAt && patch.phase !== 'PENDING_DEPOSIT') {
+    patch.depositedAt = Date.parse(response?.updatedAt) || Date.now();
   }
+  return patch;
 }
 
 export const intentsDeposits = new IntentsDepositService();
@@ -1980,11 +2012,11 @@ export const intentsDeposits = new IntentsDepositService();
  */
 export function depositUri(chain, address, { amount = null } = {}) {
   const scheme = {
-    'btc:mainnet': 'bitcoin',
-    'ltc:mainnet': 'litecoin',
-    'doge:mainnet': 'dogecoin',
-    'bch:mainnet': 'bitcoincash',
-    'dash:mainnet': 'dash',
+    btc: 'bitcoin',
+    ltc: 'litecoin',
+    doge: 'dogecoin',
+    bch: 'bitcoincash',
+    dash: 'dash',
   }[chain];
   if (!scheme || !address) return null;
   const query = amount ? `?amount=${encodeURIComponent(amount)}` : '';
@@ -2923,41 +2955,16 @@ export class IntentsChatPayments {
    * chat message, and if that fails it still knows the funds moved.
    */
   async send(prepared, secretKey, { asset, note = null, beforePublish } = {}) {
-    const signed = await this.transfers.sign(prepared, secretKey);
-
-    // Rehearse first. A refusal here costs nothing; discovering the same
-    // problem after publishing costs the relay's gas and confuses the sender.
-    const check = await this.transfers.simulate(signed);
-    if (!check.ok) {
-      throw new IntentsChatError(
-        `This payment would fail: ${check.reason}`,
-        'WOULD_FAIL',
-        { reason: check.reason },
-      );
-    }
-
-    beforePublish?.();
-    const initiatedAt = Date.now();
-    const intentHash = await publishIntent(signed);
-
-    // Wait for it to land before announcing it: the receipt then names the
-    // transaction the recipient will check, and no receipt is ever sent for
-    // a transfer that visibly failed. Seconds, usually. Still unsettled after
-    // the wait, the receipt goes without it and is checked through the relay.
-    let settlement = null;
-    try {
-      settlement = await waitForIntentSettlement(intentHash, { timeoutMs: 30_000 });
-    } catch {
-      settlement = null;
-    }
-    if (settlement && !['SETTLED', 'TIMED_OUT'].includes(settlement.status)) {
+    const settlement = await this.transfers.send(prepared, secretKey, { waitMs: 30_000, beforePublish });
+    const { intentHash, initiatedAt } = settlement;
+    if (!['SETTLED', 'TIMED_OUT'].includes(settlement.status)) {
       throw new IntentsChatError(
         `The transfer did not go through (${settlement.status}).`,
         'NOT_SETTLED',
         { intentHash, settlement },
       );
     }
-    const transactionHash = settlement?.status === 'SETTLED' ? settlement.transactionHash : null;
+    const transactionHash = settlement.status === 'SETTLED' ? settlement.transactionHash : null;
 
     return {
       intentHash,
@@ -2977,7 +2984,7 @@ export class IntentsChatPayments {
   }
 }
 
-export const intentsChatPayments = new IntentsChatPayments();
+export const intentsChatPayments = new IntentsChatPayments({ transfers: intentsTransfers });
 
 // === Wallet activity ===
 
@@ -2985,26 +2992,22 @@ export const intentsChatPayments = new IntentsChatPayments();
 //
 // There is no single public history for an intents account -- the verifier
 // keeps balances, not events, and 1Click's account history is invite-only --
-// so the list is assembled from three sources, each authoritative for its
-// own kind:
+// so the list is assembled from two sources, each authoritative for its own
+// kind:
 //
-//   deposits    the bridge's recent_deposits, per account and chain. Public,
-//               and complete: it includes deposits sent from anywhere.
-//   payments    chat payment messages, sent and received, which the app
-//               already keeps and which travel with the conversation.
-//   swaps,      a record this device writes when it places the order, whose
-//   withdrawals state is then read back from 1Click by deposit address.
-//               Orders placed on another device do not appear -- a known,
-//               accepted gap.
+//   payments    Liberdus Intents payment messages saved in conversations.
+//   deposits,   a record this device writes when it hands out a deposit
+//   swaps,      address or places an order, whose state is then read back
+//   withdrawals from 1Click by deposit address. Orders placed on another
+//               device do not appear -- a known, accepted gap. Deposits made
+//               through the retired bridge (before November 2026) had their
+//               history there, and it went with it.
 //
 // Activity entries are data; the wallet screens below render them.
 
 // A record per order is small, but a long-lived account would otherwise grow
 // its saved state without bound.
 const MAX_ORDERS = 200;
-
-// Enough history for an asset screen; the bridge pages beyond this.
-const DEPOSIT_LIMIT = 20;
 
 const shortAddress = (address) => {
   const text = String(address || '');
@@ -3022,60 +3025,6 @@ export function orderStatusFrom(status) {
 }
 
 const FINAL = new Set(['done', 'refunded', 'failed']);
-
-/**
- * Which intents asset a bridge deposit credited.
- *
- * Taken from the bridge's own token list, never built by hand: a record's
- * `near_token_id` is a NEP-141 contract for some tokens ("sol.omft.near")
- * and "<contract>:<token>" for multi-tokens ("v2_1.omni.hot.tg:56_2CM…",
- * USDT on BNB Chain), whose asset id is nep245. Prefixing nep141 to every
- * one silently dropped the multi-token deposits from the list.
- *
- * Matched on the NEAR-side token, not `defuse_asset_identifier`: two tokens
- * can share one origin asset -- Bitcoin has two on btc:mainnet:native -- and
- * the NEAR-side token is what tells them apart.
- */
-export function depositAssetId(record, bridgeTokens = []) {
-  const nearToken = String(record?.near_token_id || '');
-  if (!nearToken) return null;
-  const known = bridgeTokens.find((token) => (
-    token.multi_token_id ? `${token.near_token_id}:${token.multi_token_id}` : token.near_token_id
-  ) === nearToken);
-  if (known?.intents_token_id) return known.intents_token_id;
-  // Not in the list we hold: infer the standard from the id's shape.
-  return nearToken.includes(':') ? `nep245:${nearToken}` : `nep141:${nearToken}`;
-}
-
-/**
- * One bridge deposit record, as a row.
- *
- * `amount` arrives as a JSON number of base units, so above 2^53 it is
- * already rounded by the time it is parsed. It is displayed to a few
- * significant digits, so the loss never shows -- but it is not exact, and
- * nothing here may treat it as a balance.
- */
-export function depositEntry(record, bridgeTokens = []) {
-  const decimals = Number.isInteger(record?.decimals) ? record.decimals : 18;
-  let amount = '0';
-  try {
-    amount = formatUnits(BigInt(Math.trunc(Number(record?.amount) || 0)), decimals);
-  } catch {
-    amount = '0';
-  }
-  const status = { COMPLETED: 'done', PENDING: 'pending', FAILED: 'failed' }[record?.status] || 'pending';
-  return {
-    id: `deposit:${record?.tx_hash}`,
-    kind: 'deposit',
-    assetId: depositAssetId(record, bridgeTokens),
-    title: 'Deposit',
-    detail: record?.from ? `From ${shortAddress(record.from)}` : null,
-    amount,
-    direction: 1,
-    time: Date.parse(record?.created_at) || 0,
-    status,
-  };
-}
 
 const PAYMENT_ACTIVITY_STATUS = new Map([
   ['settled', 'done'],
@@ -3120,6 +3069,19 @@ export function paymentEntry(payment) {
  */
 export function orderEntry(order, assetId) {
   const base = { id: `order:${order.id}:${assetId}`, time: order.time, status: order.status || 'pending' };
+  if (order.kind === 'deposit') {
+    return {
+      ...base,
+      // When 1Click first saw money arrive, not when the address was made.
+      time: order.depositedAt || order.time,
+      kind: 'deposit',
+      assetId: order.assetId,
+      title: 'Deposit',
+      detail: order.blockchain ? `From ${chainDisplayName(order.blockchain)}` : null,
+      amount: order.amount || '0',
+      direction: 1,
+    };
+  }
   if (order.kind === 'withdraw') {
     return {
       ...base,
@@ -3157,11 +3119,9 @@ export function orderEntry(order, assetId) {
 
 export class IntentsActivity {
   constructor({
-    fetchDeposits = fetchRecentDeposits,
     fetchOrderStatus = getSwapStatus,
     verifyClaim = verifyTransferClaim,
   } = {}) {
-    this.fetchDeposits = fetchDeposits;
     this.fetchOrderStatus = fetchOrderStatus;
     this.verifyClaim = verifyClaim;
     this.getOrders = () => [];
@@ -3170,11 +3130,10 @@ export class IntentsActivity {
     this.claims = new Map();
   }
 
-  configure({ getOrders, saveOrders, listPayments, fetchDeposits, fetchOrderStatus, verifyClaim } = {}) {
+  configure({ getOrders, saveOrders, listPayments, fetchOrderStatus, verifyClaim } = {}) {
     if (typeof getOrders === 'function') this.getOrders = getOrders;
     if (typeof saveOrders === 'function') this.saveOrders = saveOrders;
     if (typeof listPayments === 'function') this.listPayments = listPayments;
-    if (typeof fetchDeposits === 'function') this.fetchDeposits = fetchDeposits;
     if (typeof fetchOrderStatus === 'function') this.fetchOrderStatus = fetchOrderStatus;
     if (typeof verifyClaim === 'function') this.verifyClaim = verifyClaim;
   }
@@ -3235,6 +3194,11 @@ export class IntentsActivity {
       .map(async (order) => {
         try {
           const response = await this.fetchOrderStatus(order.depositAddress, order.depositMemo || null);
+          if (order.kind === 'deposit') {
+            const patch = depositOrderPatch(order, response);
+            if (patch.phase !== order.phase || patch.amount !== order.amount) this.updateOrder(order.id, patch);
+            return;
+          }
           const status = orderStatusFrom(response?.status);
           const received = response?.swapDetails?.amountOutFormatted || null;
           if (status !== order.status || (received && status === 'done')) {
@@ -3250,32 +3214,34 @@ export class IntentsActivity {
   }
 
   /**
+   * Drop deposit addresses that expired with nothing sent to them. They were
+   * only ever offers; a used one stays, because it is the deposit's record.
+   */
+  forgetUnusedDeposits(now = Date.now()) {
+    const orders = this.getOrders();
+    const kept = orders.filter((order) => !(
+      order.kind === 'deposit'
+      && (order.phase || 'PENDING_DEPOSIT') === 'PENDING_DEPOSIT'
+      && Number(order.expiresAt) <= now
+    ));
+    if (kept.length !== orders.length) this.saveOrders(kept);
+  }
+
+  /**
    * Everything known about one asset, newest first.
    *
    * Never throws: each source that fails is reported and the rest are still
    * shown, because a list that blanks when one service is down reads as the
    * money having gone.
+   *
+   * Deposits are known from the addresses this account was given, so a
+   * deposit appears once 1Click has seen money arrive at one of them.
    */
   async forAsset(accountId, asset) {
     const assetId = asset?.assetId;
-    if (!assetId) return { entries: [], depositsUnavailable: false };
+    if (!assetId) return { entries: [] };
 
-    let depositsUnavailable = false;
-    const deposits = [];
-    try {
-      await intentsDeposits.loadBridgeTokens();
-      const chain = intentsDeposits.describeDepositTarget(assetId)?.chain;
-      if (chain && accountId) {
-        const records = await this.fetchDeposits(accountId, chain, { limit: DEPOSIT_LIMIT });
-        for (const record of records) {
-          const entry = depositEntry(record, intentsDeposits.bridgeTokens);
-          if (entry.assetId === assetId) deposits.push(entry);
-        }
-      }
-    } catch (error) {
-      console.warn('Deposit history unavailable:', error);
-      depositsUnavailable = true;
-    }
+    this.forgetUnusedDeposits();
 
     let payments = [];
     try {
@@ -3298,10 +3264,12 @@ export class IntentsActivity {
       .filter((order) => mine.some((before) => before.id === order.id))
       // A swap that never filled delivered nothing to the asset it targeted.
       .filter((order) => !(order.toAssetId === assetId && order.status !== 'done' && order.status !== 'pending'))
+      // An address nothing was sent to is not a deposit.
+      .filter((order) => !(order.kind === 'deposit' && (order.phase || 'PENDING_DEPOSIT') === 'PENDING_DEPOSIT'))
       .map((order) => orderEntry(order, assetId));
 
-    const entries = [...deposits, ...payments, ...orders].sort((a, b) => b.time - a.time);
-    return { entries, depositsUnavailable };
+    const entries = [...payments, ...orders].sort((a, b) => b.time - a.time);
+    return { entries };
   }
 
   /**
@@ -3334,9 +3302,8 @@ export const intentsActivity = new IntentsActivity();
 // The Multichain screens: the wallet surface for balances the verifier holds
 // for the account rather than on each asset's own chain.
 //
-// Shaped after the EVM Assets modal in evm-assets.js -- own menu entry, own
-// screens, tap an asset for detail -- because that is the pattern this wallet
-// already uses for assets that are not the native Liberdus balance.
+// Like EVM Assets, these screens open from the Wallet summary and show asset
+// details when you select an asset.
 //
 // Receive, Withdraw and Swap are separate screens rather than panels that open
 // underneath the balance. Each is a task with its own focus, and stacking them
@@ -3369,9 +3336,11 @@ const POPULAR = Object.freeze([
 const STARTER_ASSETS = POPULAR.slice(0, 6);
 
 // Where a deposit to an asset's address is actually credited, when that is
-// not the asset itself. Bitcoin sent to the btc:mainnet address lands as nBTC
-// -- both real test deposits did, 2026-09-28 -- so receiving "BTC" must mean
-// nBTC: the screen whose balance will move, and whose Activity will show it.
+// not the asset itself. Bitcoin deposits through the old bridge landed as
+// nBTC -- both real test deposits did, 2026-09-28 -- and the 1Click deposit
+// quote asks for nBTC too (at par, where btc.omft.near costs a fee), so
+// receiving "BTC" means nBTC: the screen whose balance will move, and whose
+// Activity will show it. DEPOSIT_ORIGINS is the same map read backwards.
 const DEPOSIT_CREDITS = Object.freeze({
   'nep141:btc.omft.near': 'nep141:nbtc.bridge.near',
 });
@@ -3724,6 +3693,7 @@ class MultichainModal {
 
   async open({ recipient = null } = {}) {
     if (!openModal(this.modal)) return;
+    this.controller.showBetaWarning();
     this.recipient = recipient ? { ...recipient } : null;
     await this.update();
   }
@@ -3871,6 +3841,9 @@ const ACTIVITY_STATUS = {
 };
 
 const dayFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
+const depositExpiryFormat = new Intl.DateTimeFormat('en-US', {
+  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+});
 const yearFormat = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 
 /** "Just now", "5 min ago", "3 h ago", "Yesterday", "Sep 23". */
@@ -3953,10 +3926,10 @@ class MultichainAssetModal {
     }
     this.activityKey = this.assetKey;
 
-    const { entries, depositsUnavailable } = await intentsActivity.forAsset(intentsAssets.getAccountId(), asset);
+    const { entries } = await intentsActivity.forAsset(intentsAssets.getAccountId(), asset);
     if (seq !== this.activitySeq) return;
     this.activity.removeAttribute('aria-busy');
-    this.renderActivity(entries, depositsUnavailable, asset);
+    this.renderActivity(entries, asset);
 
     // A received payment is a claim until checked; check the ones on screen
     // and update their rows in place.
@@ -3971,13 +3944,9 @@ class MultichainAssetModal {
     }
   }
 
-  renderActivity(entries, depositsUnavailable, asset) {
-    // "No activity" would be a claim when deposits could not be read.
-    const unavailable = depositsUnavailable
-      ? '<p class="multichain-activity-note">Deposits could not be checked right now.</p>'
-      : '';
+  renderActivity(entries, asset) {
     if (!entries.length) {
-      this.activity.innerHTML = unavailable || '<p class="multichain-activity-note">No activity yet</p>';
+      this.activity.innerHTML = '<p class="multichain-activity-note">No activity yet</p>';
       return;
     }
     this.activity.innerHTML = `<div class="multichain-list">${entries.map((entry) => {
@@ -3999,7 +3968,7 @@ class MultichainAssetModal {
             <span class="multichain-activity-status">${escapeHtml(ACTIVITY_STATUS[entry.status] || '')}</span>
           </span>
         </div>`;
-    }).join('')}</div>${unavailable}`;
+    }).join('')}</div>`;
   }
 
   renderActivityStatus(row, status) {
@@ -4262,11 +4231,10 @@ class MultichainReceiveModal {
     if (target.memo) {
       rules.unshift('Include the memo. A deposit without it is lost.');
     }
-    // Known now for the assets in DEPOSIT_CREDITS; still a live question for
-    // any other network carrying two tokens under one name.
-    const knownDestination = Object.values(DEPOSIT_CREDITS).includes(asset.assetId);
-    if (target.siblings > 0 && !knownDestination) {
-      rules.push(`This network carries more than one ${escapeHtml(name)} token; check your balance after the first deposit.`);
+    // Addresses come from a quote now, and a quote ends. Saying when is what
+    // keeps someone from saving it as a permanent receive address.
+    if (target.expiresAt) {
+      rules.push(`Send one deposit before <strong>${escapeHtml(depositExpiryFormat.format(target.expiresAt))}</strong>. Come back here for a new address after that.`);
     }
 
     this.body.innerHTML = `
@@ -5052,7 +5020,6 @@ class MultichainTokenPicker {
     this.title.textContent = title;
     this.search.value = '';
     this.render();
-    this.results.scrollTop = 0;
     openModal(this.modal);
     // Off-screen while it slides in; see DESIGN.md §6.
     setTimeout(() => this.search.focus({ preventScroll: true }), 350);
@@ -5063,6 +5030,7 @@ class MultichainTokenPicker {
   }
 
   render() {
+    this.results.scrollTop = 0;
     const query = this.search.value.trim().toLowerCase();
     const all = this.candidates();
     const held = all
@@ -5471,6 +5439,7 @@ class MultichainController {
     this.depositPickerLoad = null;
     this.depositPickerRequestId = 0;
     this.getAccount = () => null;
+    this.showBetaWarning = () => {};
     // The chat payment panel registers its send action when configured.
     this.onSend = () => {};
     this.assetsModal = new MultichainModal(this);
@@ -5509,8 +5478,9 @@ class MultichainController {
     return this.getAccount()?.keys?.secret || null;
   }
 
-  configure({ getAccount, onSend, getSettings, saveSettings } = {}) {
+  configure({ getAccount, onSend, getSettings, saveSettings, showBetaWarning } = {}) {
     if (typeof onSend === 'function') this.onSend = onSend;
+    if (typeof showBetaWarning === 'function') this.showBetaWarning = showBetaWarning;
     if (typeof getSettings === 'function') this.getSettings = getSettings;
     if (typeof saveSettings === 'function') {
       this.saveSettings = saveSettings;
@@ -5541,8 +5511,6 @@ class MultichainController {
     this.summaryValue = document.getElementById('multichainSummaryValue');
     this.summaryStatus = document.getElementById('multichainSummaryStatus');
 
-    document.getElementById('openMultichain')
-      .addEventListener('click', () => this.assetsModal.open());
     this.summaryButton?.addEventListener('click', () => this.assetsModal.open());
 
     this.loaded = true;
@@ -5607,7 +5575,7 @@ class MultichainController {
   async openDepositableAssetPicker({ title, onPick }) {
     const requestId = ++this.depositPickerRequestId;
     try {
-      this.depositPickerLoad ??= intentsDeposits.loadBridgeTokens().finally(() => {
+      this.depositPickerLoad ??= intentsDeposits.load().finally(() => {
         this.depositPickerLoad = null;
       });
       await this.depositPickerLoad;
@@ -5667,20 +5635,19 @@ export const multichain = new MultichainController();
 //
 // Sends an intents balance to another account. Their intents account is their
 // Liberdus address. A conversation supplies its recipient, while the wallet
-// resolves the username entered in the form.
+// resolves a username or accepts an address for an asset-only transfer.
 //
 // Built from the swap screen's parts -- the same amount panel, token chip and
 // picker, and the same confirmation screen -- so they read as one wallet.
 //
-// The value and the receipt settle on different networks, so the order matters
-// and is fixed: publish the transfer, then send the chat message. If the
-// message fails the sender is told plainly that the money moved and the receipt
-// did not, because the opposite order would let a receipt exist for a payment
-// that never happened. And once the transfer may be out, nothing on these
-// screens can send it again -- only the receipt can be retried.
+// Publish the transfer before sending the Liberdus Intents payment message so
+// the message cannot announce a transfer that was never published. If sending
+// the message fails, tell the sender the money moved and let them retry the
+// message without sending the transfer again.
 
 const $ = (id) => document.getElementById(id);
 const CHAT_MESSAGE_TOLL_LABEL = 'Chat message toll';
+const ADDRESS_SEND_UNCONFIRMED_WARNING = 'It may still settle. Sending again could transfer the funds twice.';
 
 // Inline so they take the control's colour (DESIGN.md §6).
 const CARET = '<svg class="multichain-chip-caret" viewBox="0 0 24 24" aria-hidden="true">'
@@ -5697,7 +5664,7 @@ export class ChatPaymentPanel {
     this.recipientName = null;
     this.assetKey = null;
     this.sending = false;
-    // Set once the transfer is out and only the chat receipt is outstanding.
+    // Set when the transfer has been sent and its Liberdus Intents payment message is pending.
     this.pendingReceipt = null;
     // Set when the outcome is known or unknowable; the button only leaves.
     this.done = false;
@@ -5727,6 +5694,7 @@ export class ChatPaymentPanel {
     this.empty = $('chatSendEmpty');
     this.recipientGroup = $('chatSendRecipientGroup');
     this.recipientInput = $('chatSendRecipient');
+    this.recipientHint = $('chatSendRecipientHint');
     this.recipientStatus = $('chatSendRecipientStatus');
     this.receiptToll = $('chatSendReceiptToll');
     this.receiptTollAmount = $('chatSendReceiptTollAmount');
@@ -5747,6 +5715,7 @@ export class ChatPaymentPanel {
       onChange: () => this.validate(),
     });
     this.noteToggle = $('chatSendNoteToggle');
+    this.noteLabel = $('chatSendNoteLabel');
     this.noteInput = $('chatSendNote');
     this.sendButton = $('chatSendButton');
     this.statusLine = $('chatSendStatus');
@@ -5884,6 +5853,12 @@ export class ChatPaymentPanel {
 
   async fillFromQR(text, session) {
     if (!this.canReadQR(session)) return;
+    if (isValidEthereumAddress(text.trim())) {
+      this.contactAutocomplete?.close();
+      this.recipientInput.value = text.trim();
+      this.handleRecipientInput();
+      return;
+    }
     let request;
     try {
       const qr = PaymentQR.decode(text);
@@ -5901,7 +5876,8 @@ export class ChatPaymentPanel {
 
     this.contactAutocomplete?.close();
     const lookup = this.qrLookup = {
-      session, input: this.recipientInput.value, username: request.username, expectedAddress: request.address, request,
+      session, input: this.recipientInput.value, kind: 'username',
+      username: request.username, expectedAddress: request.address, request,
     };
     this.validate();
     try {
@@ -5921,8 +5897,6 @@ export class ChatPaymentPanel {
     this.recipientInput.value = lookup.input = lookup.username;
     this.amount.reset(amount);
     this.noteInput.value = memo;
-    this.noteInput.hidden = !memo;
-    this.noteToggle.hidden = Boolean(memo);
   }
 
   clearRecipientLookup() {
@@ -5933,6 +5907,7 @@ export class ChatPaymentPanel {
   }
 
   setReceiptToll(tollWei = null) {
+    this.receiptToll.hidden = !this.session?.fromWallet || tollWei === null;
     if (tollWei === null) {
       this.receiptTollAmount.textContent = '';
       return;
@@ -5946,26 +5921,50 @@ export class ChatPaymentPanel {
     this.recipientStatus.dataset.kind = kind;
   }
 
+  setWalletNoteAvailable(available) {
+    this.noteInput.disabled = !available;
+    this.noteInput.hidden = !available;
+    this.noteLabel.hidden = !available;
+  }
+
   handleRecipientInput(expectedAddress) {
     const session = this.session;
     if (!this.isCurrentSession(session) || !session.fromWallet || this.recipientInput.disabled) return;
+
+    const input = this.recipientInput.value;
+    const recipient = input.trim();
+    const username = recipient.replace(/^@/, '').toLowerCase();
+    if (username !== this.recipientLookup?.username) this.noteInput.value = '';
 
     this.qrFileInput.value = '';
     this.clearRecipientLookup();
     this.recipientAddress = null;
     this.recipientName = null;
+    this.recipientHint.hidden = Boolean(recipient);
     this.setRecipientStatus('');
+    this.setWalletNoteAvailable(false);
     this.validate();
 
-    const input = this.recipientInput.value;
-    const username = input.trim().replace(/^@/, '').toLowerCase();
-    if (!username) return;
+    if (!recipient) return;
+    if (isValidEthereumAddress(recipient)) {
+      const address = intentsAccountIdForAddress(input);
+      if (address === intentsAccountIdForAddress(session.account.keys.address)) {
+        this.setRecipientStatus('You cannot send this to yourself.', 'error');
+        return;
+      }
+      this.recipientLookup = { session, input, kind: 'address' };
+      this.recipientAddress = address;
+      this.recipientName = address;
+      this.setRecipientStatus('Asset transfer only', 'ok');
+      this.validate();
+      return;
+    }
     if (!/^[a-z0-9]{3,15}$/.test(username)) {
-      this.setRecipientStatus('Enter a username with 3 to 15 letters or numbers.', 'error');
+      this.setRecipientStatus('Enter a username or a valid 0x NEAR Intents address.', 'error');
       return;
     }
 
-    const lookup = this.recipientLookup = { session, input, username, expectedAddress };
+    const lookup = this.recipientLookup = { session, input, kind: 'username', username, expectedAddress };
     this.setRecipientStatus('Checking username…');
     if (expectedAddress) return this.resolveRecipient(lookup);
     this.recipientLookupTimer = setTimeout(() => this.resolveRecipient(lookup), 300);
@@ -6021,6 +6020,8 @@ export class ChatPaymentPanel {
     }
     this.recipientAddress = address;
     this.recipientName = `@${lookup.username}`;
+    this.recipientHint.hidden = true;
+    this.setWalletNoteAvailable(true);
     this.setRecipientStatus(`Verified ${this.recipientName}`, 'ok');
     this.setReceiptToll(tollWei);
     this.validate();
@@ -6044,7 +6045,8 @@ export class ChatPaymentPanel {
     this.clearRecipientLookup();
     this.contactAutocomplete?.close();
     this.recipientGroup.hidden = !session.fromWallet;
-    this.receiptToll.hidden = !session.fromWallet;
+    this.recipientHint.hidden = !session.fromWallet;
+    this.receiptToll.hidden = true;
     this.recipientInput.value = '';
     this.qrFileInput.value = '';
     this.setRecipientStatus('');
@@ -6059,7 +6061,8 @@ export class ChatPaymentPanel {
     this.amount.reset();
     this.noteInput.value = '';
     this.noteInput.hidden = true;
-    this.noteToggle.hidden = false;
+    this.noteLabel.hidden = true;
+    this.noteToggle.hidden = session.fromWallet;
     this.setStatus('');
     this.sendButton.textContent = 'Review payment';
     this.sendButton.classList.replace('btn--secondary', 'btn--primary');
@@ -6167,15 +6170,17 @@ export class ChatPaymentPanel {
     if (!this.isCurrentSession(session) || session.loading || this.hasPendingQR() || this.reviewing || this.sending
       || !asset || !this.recipientAddress || this.amount.problem() !== null) return;
 
-    const note = this.noteInput.value.trim() || null;
-    const payment = { session, asset, amount, note, address: this.recipientAddress, lookup: this.recipientLookup };
+    const transferOnly = this.recipientLookup?.kind === 'address';
+    const note = transferOnly ? null : this.noteInput.value.trim() || null;
+    const payment = { session, asset, amount, note, transferOnly, address: this.recipientAddress, lookup: this.recipientLookup };
 
     this.reviewing = true;
     this.syncQRButtons();
     this.contactAutocomplete?.close();
     this.sendButton.disabled = true;
     this.setStatus('Checking…');
-    const { problem, tollWei } = await this.checkRecipient(payment.address, payment.lookup);
+    const { problem, tollWei } = payment.transferOnly
+      ? {} : await this.checkRecipient(payment.address, payment.lookup);
     if (!this.isCurrentSession(session)) return;
     const current = this.isCurrentPayment(payment);
     if (current && session.fromWallet) this.setReceiptToll(tollWei);
@@ -6195,14 +6200,13 @@ export class ChatPaymentPanel {
     // rest. The exact amount earns a row only when the hero had to trim it --
     // this is the screen where what is sent must be readable in full.
     const rows = [['To', name]];
+    if (transferOnly) rows.push(['Destination network', 'NEAR Intents']);
     if (session.fromWallet && asset.chainName) rows.push(['Asset network', asset.chainName]);
     if (shown !== amount) rows.push(['Exact amount', `${amount} ${asset.tokenSymbol}`]);
     if (note) rows.push(['Note', note]);
-    rows.push(
-      ['Network fee', 'None'],
-      [CHAT_MESSAGE_TOLL_LABEL, tollWei === 0n ? 'None' : `${formatUnits(tollWei)} LIB`],
-      ['Arrives', 'Instantly'],
-    );
+    rows.push(['Network fee', 'None']);
+    if (!transferOnly) rows.push([CHAT_MESSAGE_TOLL_LABEL, tollWei === 0n ? 'None' : `${formatUnits(tollWei)} LIB`]);
+    rows.push(['Arrives', 'Instantly']);
 
     multichain.confirmModal.open({
       title: 'Confirm payment',
@@ -6211,7 +6215,9 @@ export class ChatPaymentPanel {
         ${usd !== null ? `<div class="multichain-confirm-sub">about ${escapeHtml(formatUsd(usd))}</div>` : ''}`,
       rows,
       actionLabel: `Send ${asset.tokenSymbol}`,
-      note: 'Payments cannot be undone.',
+      note: transferOnly
+        ? 'Asset transfer only. To send to an external wallet, use Withdraw. Payments cannot be undone.'
+        : 'Payments cannot be undone.',
       run: (sheet) => this.run(sheet, payment),
       onClose: () => this.endReview(session),
     });
@@ -6228,11 +6234,12 @@ export class ChatPaymentPanel {
       && !this.hasPendingQR()
       && (!payment.session.fromWallet || this.isCurrentRecipientLookup(payment.lookup))
       && this.recipientAddress === payment.address && this.assetKey === payment.asset.key
-      && this.amount.tokenAmount() === payment.amount && (this.noteInput.value.trim() || null) === payment.note
+      && this.amount.tokenAmount() === payment.amount
+      && (payment.transferOnly ? null : this.noteInput.value.trim() || null) === payment.note
       && this.amount.problem() === null;
   }
 
-  /** Check whether the chat receipt can reach the recipient before funds move. */
+  /** Check whether the Liberdus Intents payment message can reach the recipient before funds move. */
   async checkRecipient(address, lookup) {
     try {
       const isCurrentLookup = () => !lookup || this.isCurrentRecipientLookup(lookup);
@@ -6241,6 +6248,16 @@ export class ChatPaymentPanel {
       console.warn('Payment recipient check failed:', error);
       return { problem: 'Could not check that this payment can reach them. Try again.' };
     }
+  }
+
+  discardStaleAddressSend(session, sheet, reviewSession) {
+    if (this.isCurrentSession(session)) return false;
+    if (this.session === session) {
+      this.sending = false;
+      this.close();
+    }
+    if (sheet.shows(reviewSession)) sheet.close();
+    return true;
   }
 
   async run(sheet, payment) {
@@ -6252,7 +6269,7 @@ export class ChatPaymentPanel {
       sheet.finish(changed, 'error');
       return;
     }
-    const { asset, amount, note, address } = payment;
+    const { asset, amount, note, address, transferOnly } = payment;
     const secretKey = payment.session.account.keys?.secret;
     if (!secretKey) {
       sheet.finish('Your account is not available. Sign in again to continue.', 'error');
@@ -6269,7 +6286,7 @@ export class ChatPaymentPanel {
     try {
       // Toll, blocks, and the LIB balance can change during confirmation.
       sheet.setStatus('Checking…');
-      if (payment.lookup) {
+      if (payment.lookup && !transferOnly) {
         const resolved = await this.lookupUsername(payment.lookup.username).catch(() => {
           throw new Error('Could not check the username. Try again.');
         });
@@ -6278,7 +6295,8 @@ export class ChatPaymentPanel {
           throw new Error('This username no longer matches the reviewed recipient. Go back and enter it again.');
         }
       }
-      const { problem, beforePublish, tollWei } = await this.checkRecipient(address, payment.lookup);
+      const { problem, beforePublish, tollWei } = transferOnly
+        ? {} : await this.checkRecipient(address, payment.lookup);
       if (!isCurrent()) throw new Error(changed);
       if (payment.session.fromWallet) this.setReceiptToll(tollWei);
       if (tollWei !== undefined && tollWei > payment.tollWei) {
@@ -6287,28 +6305,36 @@ export class ChatPaymentPanel {
       if (problem) throw new Error(problem);
 
       sheet.setStatus('Sending…');
-      prepared = await intentsChatPayments.prepare({
-        asset, recipientAddress: address, amount,
-      });
+      const transfers = transferOnly ? intentsTransfers : intentsChatPayments;
+      prepared = await transfers.prepare({ asset, recipientAddress: address, amount });
       if (!isCurrent()) throw new Error(changed);
-      sent = await intentsChatPayments.send(prepared, secretKey, {
-        asset,
-        note,
-        beforePublish: () => {
-          if (!isCurrent()) throw new Error(changed);
-          beforePublish?.(payment.tollWei);
-          publishStarted = true;
-        },
-      });
+      const beforeTransferPublish = () => {
+        if (!isCurrent()) throw new Error(changed);
+        beforePublish?.(payment.tollWei);
+        publishStarted = true;
+      };
+      if (transferOnly) {
+        sent = await intentsTransfers.send(prepared, secretKey, { waitMs: 30_000, beforePublish: beforeTransferPublish });
+      } else {
+        sent = await intentsChatPayments.send(prepared, secretKey, { asset, note, beforePublish: beforeTransferPublish });
+      }
     } catch (error) {
+      if (transferOnly && this.discardStaleAddressSend(payment.session, sheet, reviewSession)) return;
       this.sending = false;
-      // Any failure before publication is safe to retry.
-      if (!publishStarted) {
+      const rejected = transferOnly && error instanceof IntentsError && error.code === 'INTENT_REJECTED';
+      // A definite refusal is safe to retry, just like a failure before publication.
+      if (!publishStarted || rejected) {
+        const message = rejected && error.message.toLowerCase() === 'internal'
+          ? 'Your transfer wasn’t submitted. Try again in a moment.'
+          : error.message || 'That payment is not valid.';
         if (this.isCurrentSession(payment.session)) {
           this.lockForm(false);
           this.validate();
         }
-        if (!sheet.shows(reviewSession)) return;
+        if (!sheet.shows(reviewSession)) {
+          if (rejected) this.setStatus(message, 'error');
+          return;
+        }
         if (!this.isCurrentPayment(payment)) {
           sheet.finish(changed, 'error');
           return;
@@ -6318,19 +6344,38 @@ export class ChatPaymentPanel {
           payment.tollWei = error.tollWei;
           if (payment.session.fromWallet) this.setReceiptToll(error.tollWei);
         }
-        sheet.setStatus(error.message || 'That payment is not valid.', 'error');
+        sheet.setStatus(message, 'error');
         sheet.action.disabled = false;
         return;
       }
       // A failure while publishing may come after the relay took it.
       console.warn('Payment outcome unknown:', error);
-      this.finish(UNCONFIRMED, 'error');
-      if (sheet.shows(reviewSession)) sheet.finish(UNCONFIRMED, 'error');
+      const message = transferOnly
+        ? `Could not confirm submission. ${ADDRESS_SEND_UNCONFIRMED_WARNING}`
+        : UNCONFIRMED;
+      if (this.isCurrentSession(payment.session)) this.finish(message, 'error');
+      if (sheet.shows(reviewSession)) sheet.finish(message, 'error');
       return;
     }
 
-    // The money has moved. From here a failure is about the receipt only, and
-    // the form is locked so it cannot describe a second payment.
+    if (transferOnly) {
+      if (this.discardStaleAddressSend(payment.session, sheet, reviewSession)) return;
+      this.sending = false;
+      const failed = sent.status === 'FAILED';
+      const message = failed ? 'The transfer did not go through.'
+        : sent.settled ? `Sent ${prepared.amount} ${prepared.symbol}.`
+        : `Transfer submitted. ${ADDRESS_SEND_UNCONFIRMED_WARNING}`;
+      const kind = failed ? 'error' : '';
+      if (sheet.shows(reviewSession)) {
+        this.close();
+        sheet.finish(message, kind);
+      } else this.finish(message, kind);
+      void multichain.refreshAfterMove().catch(() => {});
+      return;
+    }
+
+    // Lock the form after the transfer so retrying the Liberdus Intents payment
+    // message cannot send the transfer again.
     this.lockForm(true);
     this.pendingReceipt = {
       message: sent.message,
@@ -6392,12 +6437,15 @@ export class ChatPaymentPanel {
   /** Every control that could describe a different payment. */
   lockForm(locked) {
     this.amount.setLocked(locked);
-    for (const control of [this.recipientInput, this.noteInput, this.noteToggle]) control.disabled = locked;
+    this.recipientInput.disabled = locked;
+    const canAddNote = !this.session.fromWallet || (this.recipientAddress && this.recipientLookup?.kind === 'username');
+    this.noteInput.disabled = locked || !canAddNote;
+    this.noteToggle.disabled = locked || !canAddNote;
     this.assetPicker.disabled = locked || this.session.fromWallet || this.session.loading;
     this.syncQRButtons();
   }
 
-  /** This form is finished. Leave any remaining receipt retry to chat. */
+  /** Show the outcome and leave Done as the only action. */
   finish(message, kind) {
     this.done = true;
     this.pendingReceipt = null;

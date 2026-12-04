@@ -1,9 +1,11 @@
 // Check if there is a newer version and load that using a new random url to avoid cache hits
 //   Versions should be YYYY.MMDD.HHmm like 2025.0125.1005
-const version = 'w'; // Also increment this when you increment version.html
+const version = 'x'; // Also increment this when you increment version.html
 const BOOT_SPLASH_HANDOFF_MS = 1000;
 const BOOT_SPLASH_FRAME_TIMEOUT_MS = 100;
 const BOOT_SPLASH_IMAGE_TIMEOUT_MS = 2000;
+const VERSION_CHECK_TIMEOUT_MS = 5000;
+const UPDATE_REFRESH_TIMEOUT_MS = 10000;
 let myVersion = '0';
 
 function getComparableVersion(value) {
@@ -18,34 +20,32 @@ async function checkVersion() {
   // Use network-specific version key to avoid false update alerts when switching networks
   const versionKey = network?.netid ? `version_${network.netid}` : 'version';
   myVersion = (localStorage.getItem(versionKey) || '0').trim();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), VERSION_CHECK_TIMEOUT_MS);
   let newVersion;
   try {
-    const response = await fetch(`version.html`, {cache: 'reload', headers: {
-      'Cache-Control': 'no-cache',
-      Pragma: 'no-cache',
-    }});
+    const response = await fetch('version.html', {
+      cache: 'reload',
+      headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+      signal: controller.signal,
+    });
     if (!response.ok) throw new Error('Version check failed');
     newVersion = (await response.text()).trim();
   } catch (error) {
     console.error('Version check failed:', error);
-    showToast('Version check failed. Your Internet connection may be down.', 0, 'error');
-    // Only trigger offline UI if it's a network error
+    showToast('Could not check for updates. Refresh the app to try again.', 0, 'warning');
     if (!navigator.onLine || error instanceof TypeError) {
       isOnline = false;
       updateUIForConnectivity();
     }
-    newVersion = myVersion; // Allow continuing with the old version
+    newVersion = myVersion;
+  } finally {
+    clearTimeout(timeout);
   }
-  const currentComparableVersion = getComparableVersion(myVersion);
-  const newComparableVersion = getComparableVersion(newVersion);
-  console.log(currentComparableVersion, newComparableVersion);
-  if (currentComparableVersion !== newComparableVersion) {
-    alert('Updating to new version: ' + newVersion + ' ' + version);
-    localStorage.setItem(versionKey, newVersion); // Save new version with network-specific key
-    const newUrl = window.location.href.split('?')[0];
 
-    logsModal.log(`Updated to version: ${newVersion}`)
-    await forceReload([
+  if (getComparableVersion(myVersion) !== getComparableVersion(newVersion)) {
+    const newUrl = window.location.href.split('?')[0];
+    const refreshed = await forceReload([
       newUrl,
       'styles.css',
       'app.js',
@@ -60,32 +60,43 @@ async function checkVersion() {
       'offline.html',
       'meet/index.html',
     ]);
+    if (!refreshed) {
+      showToast('Could not download the update. Refresh the app to try again.', 0, 'warning');
+      return;
+    }
+    alert('Updating to new version: ' + newVersion + ' ' + version);
+    localStorage.setItem(versionKey, newVersion);
+    logsModal.log(`Updated to version: ${newVersion}`);
     window.location.replace(newUrl);
   } else if (myVersion !== newVersion) {
     // Store the canonical format without reloading when only the separators changed.
     myVersion = newVersion;
     localStorage.setItem(versionKey, newVersion);
   }
-  logsModal.log(`Started version: ${myVersion}`)
+  logsModal.log(`Started version: ${myVersion}`);
 }
 
 async function forceReload(urls) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), UPDATE_REFRESH_TIMEOUT_MS);
   try {
-    // Fetch with cache-busting headers
-    const fetchPromises = urls.map((url) =>
-      fetch(url, {
-        cache: 'reload',  // this bypasses the cache to get from the server and updates the cache
-        headers: {        // this bypasses the cache of any proxies between the client and the server
-          'Cache-Control': 'no-cache',
-          Pragma: 'no-cache',
-        },
-      })
-    );
-    const results = await Promise.all(fetchPromises);
-    return results;
+    await Promise.all(urls.map(async (url) => {
+      const response = await fetch(url, {
+        cache: 'reload',
+        headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`Could not refresh ${url} (HTTP ${response.status})`);
+      // Keep the timeout active until the asset body finishes downloading.
+      await response.arrayBuffer();
+    }));
+    return true;
   } catch (error) {
-    console.error('Force reload failed:', error);
-    throw error;
+    console.error('Update download failed:', error);
+    return false;
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
   }
 }
 
@@ -255,8 +266,6 @@ const MENU_NAVIGATION_LOCK_MS = 400;
 const MAX_CHAT_MESSAGE_BYTES = 10000; // UTF-8 bytes for chat messages
 const BRIDGE_USERNAME = 'liberdusbridge';
 const TRANSACTION_TIMESTAMP_OFFSET_MS = 0; // Transaction offset to allow for slow connections
-const IS_DEV_NETWORK = network?.name === 'Devnet';
-
 let myData = null;
 let myAccount = null; // this is set to myData.account for convience
 let timeSkew = 0;
@@ -273,15 +282,44 @@ let initialViewportHeight = window.innerHeight;
 
 // parameters to add to the call URL when opening the page
 const callUrlParams = `#config.toolbarButtons=["camera","microphone","desktop","hangup"]&config.disableDeepLinking=true&config.prejoinPageEnabled=false&config.startWithAudioMuted=false&startWithVideoMuted=false&userInfo.displayName=`
-// Keep existing default-host call links valid when the configured service changes.
-const ALLOWED_CALL_ORIGINS = Object.freeze(['https://meet.liberdus.com', new URL(network.meetUrl).origin]);
+
+class NetworkConfig {
+  static isUsable() {
+    return typeof network !== 'undefined' && this.isValidNetworkId(network?.netid);
+  }
+
+  static isValidNetworkId(value) {
+    return typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value);
+  }
+
+  static getKnownNetworkIds() {
+    if (!Array.isArray(network.netids)) return [];
+    return [...new Set(network.netids.filter(value => this.isValidNetworkId(value)))];
+  }
+
+  static getMeetBaseUrl() {
+    const value = typeof network === 'undefined' ? null : network?.meetUrl;
+    return this.parseMeetUrl(value);
+  }
+
+  static parseMeetUrl(value) {
+    if (typeof value !== 'string') return null;
+    const candidate = value.trim();
+    if (candidate.length > 4096 || !/^https?:\/\//i.test(candidate)) return null;
+
+    try {
+      const url = new URL(candidate);
+      return url.username || url.password ? null : url;
+    } catch {
+      return null;
+    }
+  }
+}
 
 function normalizeCallUrl(value) {
-  if (typeof value !== 'string' || !/^https?:\/\//i.test(value.trim())) return '';
-  const normalized = normalizeResourceUrl(value, network.meetUrl);
-  if (!normalized) return '';
-  const url = new URL(normalized);
-  if (!ALLOWED_CALL_ORIGINS.includes(url.origin)) return '';
+  const url = NetworkConfig.parseMeetUrl(value);
+  const allowedOrigin = NetworkConfig.getMeetBaseUrl()?.origin;
+  if (!url || url.origin !== allowedOrigin) return '';
   url.hash = '';
   return url.toString();
 }
@@ -833,9 +871,14 @@ function lockRapidMenuClicks(menuList) {
 
 // Load saved account data and update chat list on page load
 document.addEventListener('DOMContentLoaded', async () => {
+  if (!NetworkConfig.isUsable()) {
+    welcomeScreen.showNetworkStartupError();
+    return;
+  }
+
   installModalTransitionListeners();
   markConnectivityDependentElements();
-  await checkVersion(); // version needs to be checked before anything else happens
+  await checkVersion();
   timeDifference(); // Calculate and log time difference early
 
   setupConnectivityDetection();
@@ -1211,6 +1254,11 @@ function setFirstTimeTipShown(tipName) {
 
 class WelcomeScreen {
   constructor() {}
+
+  showNetworkStartupError() {
+    document.getElementById('networkStartupError').classList.remove('hidden');
+    document.getElementById('bootSplash').classList.add('hidden');
+  }
 
   load() {
     this.screen = document.getElementById('welcomeScreen');
@@ -1830,7 +1878,56 @@ const footer = new Footer();
 
 class ChatsScreen {
   constructor() {
+    this.syncLog = new Map();
+  }
 
+  // Record changes in outcome, so polling the same failed chat stays quiet.
+  logSyncOutcome(operation, id, outcome, recovered = false) {
+    const key = `${myAccount?.keys?.address}:${operation}:${id}`;
+    if (recovered) {
+      const hadFailure = this.syncLog.delete(key);
+      if (!outcome && !hadFailure) return;
+    } else {
+      if (this.syncLog.get(key) === outcome) return;
+      if (this.syncLog.size >= 100) this.syncLog.delete(this.syncLog.keys().next().value);
+      this.syncLog.set(key, outcome);
+    }
+    logsModal.log(`Chat sync (${String(id).slice(0, 12)}): ${operation} — ${outcome || 'Recovered'}`);
+  }
+
+  async retrySyncRead(operation, id, read) {
+    const account = myAccount;
+    try {
+      const value = await read();
+      if (myAccount !== account) return undefined;
+      this.logSyncOutcome(operation, id, null, true);
+      return value;
+    } catch (firstError) {
+      if (myAccount !== account) return undefined;
+      try {
+        const value = await read();
+        if (myAccount !== account) return undefined;
+        this.logSyncOutcome(operation, id, `${firstError.message}; retry succeeded`, true);
+        return value;
+      } catch (retryError) {
+        if (myAccount !== account) return undefined;
+        this.logSyncOutcome(operation, id, `${firstError.message}; retry failed: ${retryError.message}`);
+        return undefined;
+      }
+    }
+  }
+
+  async verifySyncUsername(username, address, txid) {
+    const name = typeof username === 'string' && normalizeUsername(username);
+    if (name) {
+      const resolved = await this.retrySyncRead('Username lookup', txid,
+        () => getUsernameAddress(name, { requireNetworkResult: true }));
+      if (resolved === undefined) return null; // Both network attempts failed.
+      const verified = await getVerifiedUsername(name, address, () => resolved);
+      if (verified) return verified;
+    }
+    this.logSyncOutcome('Username check', txid, 'Rejected unverified username');
+    return null;
   }
 
   load() {
@@ -2325,6 +2422,13 @@ class WalletScreen {
       showToast('The LIB in this Testnet is not of any value and will not be transferred to the Mainnet.', 0, 'info');
       setFirstTimeTipShown('testnetWarning');
     }
+  }
+
+  showAssetBetaWarning(tipName, assetLabel) {
+    if (!myData?.account || checkFirstTimeTip(tipName)) return;
+
+    showToast(`${assetLabel} is experimental (beta). Use only small amounts.`, 0, 'warning');
+    setFirstTimeTipShown(tipName);
   }
 
   close() {
@@ -3417,6 +3521,7 @@ class DaoModal {
         if (headlineEl) headlineEl.textContent = 'No claimable proposals found';
         if (sublineEl) sublineEl.textContent = 'Claimable proposals appear here when available';
       } else if (DAO_PROJECT_FILTER_KEYS.has(this.selectedFilterKey)) {
+        const label = getDaoStateLabel(this.selectedFilterKey);
         if (headlineEl) headlineEl.textContent = `No ${label.toLowerCase()} projects found`;
         if (sublineEl) sublineEl.textContent = 'Projects appear here after proposal acceptance';
       } else {
@@ -3697,6 +3802,18 @@ function formatDurationParts(milliseconds) {
 }
 
 class AddProposalModal {
+  static USD_EXTRA_DECIMALS = /\.\d{3}/;
+
+  static EMPTY_MILESTONE = Object.freeze({
+    title: '',
+    description: '',
+    deliverable: '',
+    durationDays: '',
+    costUsdStr: '',
+    penaltyUsdStr: '0.00',
+    bonusUsdStr: '0.00',
+  });
+
   load() {
     this.modal = document.getElementById('addProposalModal');
     this.bindCommitteeAddressCopy(this.modal);
@@ -3743,8 +3860,8 @@ class AddProposalModal {
         null,
         () => this.handleCreate()
       ));
-      this.form.addEventListener('input', (event) => this.clearValidationError(event.target));
-      this.form.addEventListener('change', (event) => this.clearValidationError(event.target));
+      this.form.addEventListener('input', (event) => this.handleDraftInput(event));
+      this.form.addEventListener('change', (event) => this.handleDraftInput(event));
       this.form.addEventListener('click', (event) => this.handleFormHelpClick(event));
     }
 
@@ -3778,6 +3895,7 @@ class AddProposalModal {
   open() {
     openModal(this.modal);
     enterFullscreen();
+    this.discardWarningShown = false;
     this.resetConfigCache();
     this.proposalFeeUsdStr = null;
     this.maxGracePeriodMs = null;
@@ -3813,9 +3931,55 @@ class AddProposalModal {
   }
 
   close() {
+    if (!this.discardWarningShown && this.hasUnsavedChanges()) {
+      this.discardWarningShown = true;
+      showToast('Press back again to discard changes.', 5000, 'warning');
+      return;
+    }
+
+    this.forceClose();
+  }
+
+  forceClose() {
     PopupSelect.hide();
     this.modal.classList.remove('active');
+    this.discardWarningShown = false;
     enterFullscreen();
+  }
+
+  handleDraftInput(event) {
+    this.discardWarningShown = false;
+    this.clearValidationError(event.target);
+  }
+
+  hasUnsavedChanges() {
+    if (
+      this.titleInput?.value || this.descriptionInput?.value ||
+      (this.typeSelect && this.typeSelect.value !== 'governance') ||
+      (this.emergencySelect && this.emergencySelect.value !== 'false') ||
+      this.reviewStartTimeMs !== 0 || this.gracePeriodMs !== 0
+    ) {
+      return true;
+    }
+    return this.hasProjectChanges() || this.hasOptionChanges();
+  }
+
+  hasProjectChanges() {
+    const { address, milestones } = this.projectDraft;
+    if (address || milestones.length !== 1) return true;
+
+    const [milestone] = milestones;
+    return Object.entries(AddProposalModal.EMPTY_MILESTONE).some(([field, value]) => milestone[field] !== value);
+  }
+
+  hasOptionChanges() {
+    if (this.options.length > 1) return true;
+    const { changes } = this.options[0];
+    if (changes.length === 0) return false;
+
+    // The first parameter is filled in automatically when config values load.
+    const [defaultOption] = this.getConfigOptions();
+    return !defaultOption || JSON.stringify(changes) !== JSON.stringify([this.createChange(defaultOption.key)]);
   }
 
   isActive() {
@@ -4116,13 +4280,7 @@ class AddProposalModal {
     this.projectMilestoneSequence += 1;
     return {
       uiId: `milestone-${this.projectMilestoneSequence}`,
-      title: '',
-      description: '',
-      deliverable: '',
-      durationDays: '',
-      costUsdStr: '',
-      penaltyUsdStr: '0',
-      bonusUsdStr: '0',
+      ...AddProposalModal.EMPTY_MILESTONE,
     };
   }
 
@@ -4189,20 +4347,20 @@ class AddProposalModal {
           </div>
           <div class="form-group">
             <label for="${idPrefix}Duration">Duration (days) <span class="dao-form-required" aria-hidden="true">*</span></label>
-            <input id="${idPrefix}Duration" class="form-control" type="text" inputmode="numeric" maxlength="4" placeholder="30" value="${escapeDaoFormAttribute(milestone.durationDays)}" data-dao-milestone-field="durationDays" data-dao-milestone-id="${uiId}" required />
+            <input id="${idPrefix}Duration" class="form-control" type="number" inputmode="numeric" min="1" max="${DAO_PROJECT_DURATION_MAX_DAYS}" step="1" placeholder="30" value="${escapeDaoFormAttribute(milestone.durationDays)}" data-dao-milestone-field="durationDays" data-dao-milestone-id="${uiId}" required />
             <div class="dao-form-help">1–${DAO_PROJECT_DURATION_MAX_DAYS} days</div>
           </div>
           <div class="form-group">
             <label for="${idPrefix}Cost">Cost (USD) <span class="dao-form-required" aria-hidden="true">*</span></label>
-            <input id="${idPrefix}Cost" class="form-control" type="text" inputmode="decimal" maxlength="34" placeholder="0" value="${escapeDaoFormAttribute(milestone.costUsdStr)}" data-dao-milestone-field="costUsdStr" data-dao-milestone-id="${uiId}" required />
+            <input id="${idPrefix}Cost" class="form-control" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0.00" value="${escapeDaoFormAttribute(milestone.costUsdStr)}" data-dao-milestone-field="costUsdStr" data-dao-milestone-id="${uiId}" required />
           </div>
           <div class="form-group">
             <label for="${idPrefix}Penalty">Late Penalty (USD) <span class="dao-form-required" aria-hidden="true">*</span></label>
-            <input id="${idPrefix}Penalty" class="form-control" type="text" inputmode="decimal" maxlength="34" value="${escapeDaoFormAttribute(milestone.penaltyUsdStr)}" data-dao-milestone-field="penaltyUsdStr" data-dao-milestone-id="${uiId}" required />
+            <input id="${idPrefix}Penalty" class="form-control" type="number" inputmode="decimal" min="0" step="0.01" value="${escapeDaoFormAttribute(milestone.penaltyUsdStr)}" data-dao-milestone-field="penaltyUsdStr" data-dao-milestone-id="${uiId}" required />
           </div>
           <div class="form-group">
             <label for="${idPrefix}Bonus">Early Bonus (USD) <span class="dao-form-required" aria-hidden="true">*</span></label>
-            <input id="${idPrefix}Bonus" class="form-control" type="text" inputmode="decimal" maxlength="34" value="${escapeDaoFormAttribute(milestone.bonusUsdStr)}" data-dao-milestone-field="bonusUsdStr" data-dao-milestone-id="${uiId}" required />
+            <input id="${idPrefix}Bonus" class="form-control" type="number" inputmode="decimal" min="0" step="0.01" value="${escapeDaoFormAttribute(milestone.bonusUsdStr)}" data-dao-milestone-field="bonusUsdStr" data-dao-milestone-id="${uiId}" required />
           </div>
         </div>
       </section>
@@ -4222,15 +4380,7 @@ class AddProposalModal {
     if (!milestone) return;
 
     const field = event.target.dataset.daoMilestoneField;
-    let value = event.target.value;
-    if (field === 'durationDays') {
-      value = value.replace(/\D/g, '').slice(0, String(DAO_PROJECT_DURATION_MAX_DAYS).length);
-    } else if (field === 'costUsdStr' || field === 'penaltyUsdStr' || field === 'bonusUsdStr') {
-      value = normalizeDaoParameterInput(value);
-    }
-
-    event.target.value = value;
-    milestone[field] = value;
+    milestone[field] = event.target.value;
     if (field === 'costUsdStr' || field === 'bonusUsdStr') this.renderProjectBudgetSummary();
   }
 
@@ -4246,6 +4396,7 @@ class AddProposalModal {
     if (actionButton.matches('[data-dao-remove-milestone]')) {
       if (this.projectDraft.milestones.length === 1) return;
       this.projectDraft.milestones.splice(index, 1);
+      this.discardWarningShown = false;
       this.renderProjectEditor();
       const nextIndex = Math.min(index, this.projectDraft.milestones.length - 1);
       this.focusProjectMilestone(this.projectDraft.milestones[nextIndex].uiId);
@@ -4257,6 +4408,7 @@ class AddProposalModal {
     if (destination < 0 || destination >= this.projectDraft.milestones.length) return;
     const [milestone] = this.projectDraft.milestones.splice(index, 1);
     this.projectDraft.milestones.splice(destination, 0, milestone);
+    this.discardWarningShown = false;
     this.renderProjectEditor();
     this.focusProjectMilestone(uiId);
     this.announceProjectChange(`Moved milestone to position ${destination + 1}`);
@@ -4270,6 +4422,7 @@ class AddProposalModal {
 
     const milestone = this.createProjectMilestone();
     this.projectDraft.milestones.push(milestone);
+    this.discardWarningShown = false;
     this.renderProjectEditor();
     this.focusProjectMilestone(milestone.uiId);
     this.announceProjectChange(`Added milestone ${this.projectDraft.milestones.length}`);
@@ -4286,10 +4439,14 @@ class AddProposalModal {
   }
 
   renderProjectBudgetSummary() {
-    const summary = getDaoProjectBudgetSummary(this.projectDraft?.milestones);
-    if (this.projectBaseCost) this.projectBaseCost.textContent = summary.baseCostUsdStr;
-    if (this.projectMaximumBonus) this.projectMaximumBonus.textContent = summary.maximumBonusUsdStr;
-    if (this.projectMaximumBudget) this.projectMaximumBudget.textContent = summary.maximumAuthorizedUsdStr;
+    const amounts = this.projectDraft?.milestones.map(({ costUsdStr, bonusUsdStr }) => ({
+      costUsdStr: AddProposalModal.USD_EXTRA_DECIMALS.test(costUsdStr) ? '' : costUsdStr,
+      bonusUsdStr: AddProposalModal.USD_EXTRA_DECIMALS.test(bonusUsdStr) ? '' : bonusUsdStr,
+    }));
+    const summary = getDaoProjectBudgetSummary(amounts);
+    if (this.projectBaseCost) this.projectBaseCost.textContent = formatDaoProjectDraftUsd(summary.baseCostUsdStr, '');
+    if (this.projectMaximumBonus) this.projectMaximumBonus.textContent = formatDaoProjectDraftUsd(summary.maximumBonusUsdStr, '');
+    if (this.projectMaximumBudget) this.projectMaximumBudget.textContent = formatDaoProjectDraftUsd(summary.maximumAuthorizedUsdStr, '');
   }
 
   createOption() {
@@ -4621,6 +4778,7 @@ class AddProposalModal {
       change.value.splice(index, 1);
       focusIndex = Math.min(index, change.value.length - 1);
     }
+    this.discardWarningShown = false;
     const groupId = group.id;
     this.renderOptions();
     const updatedGroup = document.getElementById(groupId);
@@ -4644,6 +4802,7 @@ class AddProposalModal {
     }
 
     this.options.push(this.createOption());
+    this.discardWarningShown = false;
     this.synchronizeOptions();
     this.renderOptions();
     PopupSelect.focus(this.optionsList?.querySelector(
@@ -4665,6 +4824,7 @@ class AddProposalModal {
     }
 
     template.changes.push(this.createChange(nextOption.key));
+    this.discardWarningShown = false;
     this.synchronizeOptions();
     this.renderOptions();
     const parameterSelect = this.optionsList?.querySelector(
@@ -4688,6 +4848,7 @@ class AddProposalModal {
     const removeOptionButton = event.target.closest('[data-dao-remove-option]');
     if (removeOptionButton) {
       this.options.splice(Number(removeOptionButton.dataset.daoRemoveOption), 1);
+      this.discardWarningShown = false;
       this.renderOptions();
       return;
     }
@@ -4701,6 +4862,7 @@ class AddProposalModal {
     const template = this.options[0];
     if (!template || template.changes.length <= 1) return;
     template.changes.splice(changeIndex, 1);
+    this.discardWarningShown = false;
     this.synchronizeOptions();
     this.renderOptions();
   }
@@ -4766,6 +4928,7 @@ class AddProposalModal {
     dateTimePickerModal.open({
       onDone: (timestamp) => {
         if (timestamp === null) return;
+        if (timestamp !== this.reviewStartTimeMs) this.discardWarningShown = false;
         this.reviewStartTimeMs = timestamp;
         this.renderReviewStartTime();
         this.clearValidationError(this.reviewStartButton);
@@ -4802,6 +4965,7 @@ class AddProposalModal {
       }),
       onDone: (durationMs) => {
         if (durationMs === null) return;
+        if (durationMs !== this.gracePeriodMs) this.discardWarningShown = false;
         this.gracePeriodMs = durationMs;
         this.renderGracePeriodLimitHint();
         this.clearValidationError(this.gracePeriodButton);
@@ -5003,6 +5167,16 @@ class AddProposalModal {
       || milestoneElement;
   }
 
+  validateProjectUsdPrecision() {
+    for (const [index, milestone] of this.projectDraft.milestones.entries()) {
+      const field = ['costUsdStr', 'penaltyUsdStr', 'bonusUsdStr']
+        .find((key) => AddProposalModal.USD_EXTRA_DECIMALS.test(milestone[key]));
+      if (!field) continue;
+      const target = this.getProjectValidationTarget({ daoProjectField: field, daoProjectMilestoneIndex: index });
+      throw this.createValidationError('Enter a USD amount with up to two decimal places', target);
+    }
+  }
+
   async handleCreate() {
     this.clearValidationErrors();
     const title = (this.titleInput?.value || '').trim();
@@ -5041,6 +5215,7 @@ class AddProposalModal {
       }
 
       if (proposalType === DAO_PROJECT_TYPE) {
+        this.validateProjectUsdPrecision();
         const draft = buildDaoProjectProposalCreateDraft({
           from: myAccount?.keys?.address ? longAddress(myAccount.keys.address) : '',
           displayTitle: title,
@@ -5252,9 +5427,9 @@ function renderDaoProjectMilestones(milestones) {
       <div class="proposal-info-grid">
         ${renderDaoProposalRows([
           ['Duration', formatDaoDurationEstimate(milestone.duration)],
-          ['Cost', `${milestone.costUsdStr} USD`],
-          ['Late penalty', `${milestone.penaltyUsdStr} USD`],
-          ['Early bonus', `${milestone.bonusUsdStr} USD`],
+          ['Cost', formatDaoProjectDraftUsd(milestone.costUsdStr)],
+          ['Late penalty', formatDaoProjectDraftUsd(milestone.penaltyUsdStr)],
+          ['Early bonus', formatDaoProjectDraftUsd(milestone.bonusUsdStr)],
         ])}
       </div>
     </article>
@@ -5266,6 +5441,11 @@ function renderDaoProjectMilestones(milestones) {
       <div class="dao-project-review-milestone-list">${milestoneHtml}</div>
     </section>
   `;
+}
+
+function formatDaoProjectDraftUsd(value, unit = ' USD') {
+  const [whole, fraction = ''] = value.split('.');
+  return `${whole}.${fraction.padEnd(2, '0')}${unit}`;
 }
 
 function formatDaoProjectUsd(value) {
@@ -5579,7 +5759,7 @@ class ConfirmProposalModal {
       }
       this.setSubmitting(false);
       this.close();
-      addProposalModal.close();
+      addProposalModal.forceClose();
       showToast('Proposal submitted—pending confirmation', 4000, 'info');
     } catch (error) {
       console.warn('Failed to submit DAO proposal:', error);
@@ -5650,9 +5830,9 @@ class ConfirmProposalModal {
       renderDaoProposalOptions(proposal),
       renderDaoProposalSection('Project Funding', [
         ['Recipient', normalizeDaoAddress(project.address)],
-        ['Base cost', `${budget.baseCostUsdStr} USD`],
-        ['Maximum bonuses', `${budget.maximumBonusUsdStr} USD`],
-        ['Maximum authorized', `${budget.maximumAuthorizedUsdStr} USD`],
+        ['Base cost', formatDaoProjectDraftUsd(budget.baseCostUsdStr)],
+        ['Maximum bonuses', formatDaoProjectDraftUsd(budget.maximumBonusUsdStr)],
+        ['Maximum authorized', formatDaoProjectDraftUsd(budget.maximumAuthorizedUsdStr)],
       ], 'dao-project-review-funding'),
       renderDaoProjectMilestones(project.milestones),
       renderDaoProposalSection('Overview', [
@@ -8564,8 +8744,8 @@ class ChatSettingsModal {
   }
 
   updatePreview() {
-    this.preview.style.setProperty('--chat-settings-preview-message-font-size', this.draftFontSizePx + 'px');
-    this.preview.style.setProperty('--chat-settings-preview-message-meta-font-size', this.metaFontSizePx(this.draftFontSizePx) + 'px');
+    this.preview.style.setProperty('--chat-message-font-size', this.draftFontSizePx + 'px');
+    this.preview.style.setProperty('--chat-message-meta-font-size', this.metaFontSizePx(this.draftFontSizePx) + 'px');
   }
 
   setSliderValue(value) {
@@ -10953,7 +11133,7 @@ class EditContactModal {
     // Update the avatar section
     this.avatarDiv.innerHTML = document.getElementById('contactInfoAvatar').innerHTML;
     // update the name and subtitle
-    nameDiv.textContent = contactInfoModal.usernameDiv.textContent;
+    nameDiv.textContent = document.getElementById('contactInfoUsername').textContent;
     subtitleDiv.textContent = contactInfoModal.subtitleDiv.textContent;
 
     // update the provided name
@@ -11876,14 +12056,16 @@ async function updateAssetPricesIfNeeded() {
   await getLibUsdPrice();
 }
 
-async function queryNetwork(url, abortSignal = null) {
+async function queryNetwork(url, abortSignal = null, requireResponse = false) {
   //console.log('queryNetwork', url)
   if (!isOnline) {
+    if (requireResponse) throw new Error('Offline');
     console.warn('QueryNetwork: not online');
     return null;
   }
   const selectedGateway = getGatewayForRequest();
   if (!selectedGateway) {
+    if (requireResponse) throw new Error('No gateway available');
     console.error('No gateway available for network query');
     showToast('queryNetwork: no gateway', 0, 'error')
     return null;
@@ -11894,9 +12076,11 @@ async function queryNetwork(url, abortSignal = null) {
 //      showToast(`${now} query ${selectedGateway.web}${url}`, 0, 'info')
     }
     const response = await fetch(`${selectedGateway.web}${url}`, { signal: abortSignal });
+    if (requireResponse && !response.ok) throw new Error(`Gateway returned HTTP ${response.status}`);
     const data = parse(await response.text());
     return data;
   } catch (error) {
+    if (requireResponse) throw error;
     // Check if error is due to abort
     if (error.name === 'AbortError') {
       console.error('queryNetwork aborted:', url);
@@ -11930,19 +12114,21 @@ async function getChats(keys, retry = 1) {
   //console.log('messages', myData.contacts[keys.address].messages)
   //console.log('last messages', myData.contacts[keys.address].messages.at(-1))
   //console.log('timestamp', myData.contacts[keys.address].messages.at(-1).timestamp)
-  let timestamp = myAccount.chatTimestamp || 0;
+  const account = myAccount;
+  let timestamp = account.chatTimestamp || 0;
   //    const timestamp = myData.contacts[keys.address]?.messages?.at(-1).timestamp || 0
 
   if (timestamp > longPollResult.timestamp){ timestamp = longPollResult.timestamp }
 
   const senders = await queryNetwork(`/account/${longAddress(keys.address)}/chats/${timestamp}`); // TODO get this working
+  if (myAccount !== account) return 0;
   //    const senders = await queryNetwork(`/account/${longAddress(keys.address)}/chats/0`) // TODO stop using this
   let chatCount = senders?.chats ? Object.keys(senders.chats).length : 0; // Handle null/undefined senders.chats
   if (senders && senders.chats && chatCount) {
     await processChats(senders.chats, keys);
+    if (myAccount !== account) return 0;
   } else {
     console.error('getChats: no senders found')
-    myAccount.chatTimestamp = timestamp;
   }
   if (chatModal.address) {
     // clear the unread count of address for open chat modal
@@ -12020,18 +12206,20 @@ async function getVerifiedChatContactKeys(address) {
     };
   }
 
-  try {
-    const accountInfo = await queryNetwork(`/account/${longAddress(address)}`);
+  const keys = await chatsScreen.retrySyncRead('Signing-key lookup', address, async () => {
+    const accountInfo = await queryNetwork(`/account/${longAddress(address)}`, null, true);
     const publicKey = accountInfo?.account?.publicKey;
-    if (!isPublicKeyForAddress(publicKey, address, generateAddress)) return null;
+    if (!publicKey) throw new Error('Signing key unavailable');
+    if (!isPublicKeyForAddress(publicKey, address, generateAddress)) {
+      chatsScreen.logSyncOutcome('Signing-key check', address, 'Rejected key/address mismatch');
+      return null;
+    }
     return {
       public: publicKey.replace(/^0x/i, ''),
       pqPublic: accountInfo?.account?.pqPublicKey || existingContact?.pqPublic || null,
     };
-  } catch (error) {
-    console.warn('Unable to resolve authenticated chat participant keys', error);
-    return null;
-  }
+  });
+  return keys ?? null;
 }
 
 /**
@@ -13387,7 +13575,8 @@ async function processChats(chats, keys) {
     : bin2hex(getPublicKey(hex2bin(keys.secret)));
   const verifiedChats = new Map();
 
-  // Prepare the whole batch before changing contacts, messages, or the sync cursor.
+  const crypto = { ethHashMessage, generateAddress, hashBytes, stringify, verifyMessage };
+  // A failed lookup in one chat must not prevent other verified transactions from syncing.
   for (const sender in chats) {
     let from;
     let expectedChatId;
@@ -13395,48 +13584,50 @@ async function processChats(chats, keys) {
       from = normalizeAddress(sender);
       expectedChatId = getExpectedChatId(currentUserAddress, from, hashBytes);
     } catch {
-      console.warn('Ignoring chat entry with an invalid participant address');
+      chatsScreen.logSyncOutcome('Chat check', sender, 'Rejected invalid participant address');
       continue;
     }
     if (chats[sender] !== expectedChatId) {
-      console.warn('Ignoring chat entry with a mismatched chat identifier');
+      chatsScreen.logSyncOutcome('Chat check', from, 'Rejected mismatched chat identifier');
       continue;
     }
 
-    // Fetch messages using the adjusted timestamp
-    const res = await queryNetwork(`/messages/${expectedChatId}/${messageQueryTimestamp}`);
-    if (res && res.messages) {
-      const contactKeys = await getVerifiedChatContactKeys(from);
+    const messages = await chatsScreen.retrySyncRead('Message history', expectedChatId, async () => {
+      const res = await queryNetwork(`/messages/${expectedChatId}/${messageQueryTimestamp}`, null, true);
+      if (!res?.messages || typeof res.messages !== 'object') throw new Error('Message history unavailable');
+      return res.messages;
+    });
+    if (!myAccount) return;
+    if (messages) {
+      let contactKeys; // Resolve once, only if an inbound transaction needs a signing key.
       const verifiedMessages = [];
-      for (const [order, tx] of Object.entries(res.messages)) {
+      for (const [order, tx] of Object.entries(messages)) {
         let transactionFrom = '';
         try {
           transactionFrom = normalizeAddress(tx?.from);
         } catch {
           // validateChatTransaction returns the specific participant error below.
         }
-        const publicKey = transactionFrom === currentUserAddress
-          ? currentUserPublicKey
-          : contactKeys?.public;
-        const validation = validateChatTransaction(tx, {
+        const context = {
           currentAddress: currentUserAddress,
           contactAddress: from,
           expectedChatId,
           networkId: network.netid,
-          publicKey,
-        }, {
-          ethHashMessage,
-          generateAddress,
-          hashBytes,
-          stringify,
-          verifyMessage,
-        });
-        if (!validation.ok) {
-          if (validation.reason === 'public_key_unavailable') {
-            console.warn('Deferring chat sync until the participant signing key is available');
-            return;
+          publicKey: transactionFrom === currentUserAddress ? currentUserPublicKey : contactKeys?.public,
+        };
+        let validation = validateChatTransaction(tx, context, crypto);
+        if (validation.reason === 'public_key_unavailable' && contactKeys === undefined) {
+          contactKeys = await getVerifiedChatContactKeys(from);
+          if (!myAccount) return;
+          if (contactKeys) {
+            context.publicKey = contactKeys.public;
+            validation = validateChatTransaction(tx, context, crypto);
           }
-          console.warn(`Ignoring unauthenticated chat transaction: ${validation.reason}`);
+        }
+        if (!validation.ok) {
+          if (validation.reason !== 'public_key_unavailable') {
+            chatsScreen.logSyncOutcome('Transaction check', expectedChatId, `Rejected: ${validation.reason}`);
+          }
           continue;
         }
         verifiedMessages.push({ order, tx, txid: validation.txid });
@@ -13486,7 +13677,6 @@ async function processChats(chats, keys) {
         const { order: i, tx, txid: txidHex } = verifiedMessage;
         let useTxTimestamp = false;
 
-        newTimestamp = tx.timestamp > newTimestamp ? tx.timestamp : newTimestamp;
         mine = normalizeAddress(tx.from) === currentUserAddress;
         // timestamp-skew check for incoming messages/transfers (ensures we don't use out of range sent_timestamp)
         if (!mine && (tx.type === 'message' || tx.type === 'transfer')) {
@@ -13530,6 +13720,7 @@ async function processChats(chats, keys) {
           const statusContact = myData.contacts[statusContactAddress];
           if (txFrom !== currentUserAddress && !statusContact.username && tx.username) {
             const verifiedUsername = await getVerifiedUsername(tx.username, txFrom, getUsernameAddress);
+            if (!myAccount) return;
             if (verifiedUsername) {
               statusContact.username = verifiedUsername;
             } else {
@@ -13555,6 +13746,7 @@ async function processChats(chats, keys) {
             needsStatusChatRefresh = true;
           }
 
+          newTimestamp = Math.max(newTimestamp, tx.timestamp);
           continue;
         }
 
@@ -13577,6 +13769,7 @@ async function processChats(chats, keys) {
           }
           else if (payload.encrypted) {
             await ensureContactKeys(from);
+            if (!myAccount) return;
             if (!myData.contacts[from]?.public) {
               console.warn(`no public key found for sender ${sender}`);
               continue;
@@ -13688,6 +13881,7 @@ async function processChats(chats, keys) {
                     reactNativeApp.sendCancelScheduledCall(contact?.username, Number(messageToDelete.callTime));
                   }
                   if (didDeleteMessage) {
+                    newTimestamp = Math.max(newTimestamp, tx.timestamp);
                     purgeContactReactionsForTarget(contact, messageToDelete.txid);
                     purgePendingReactionsForTarget(from, messageToDelete.txid);
                     syncChatLatestActivityTimestamp(from, contact);
@@ -13730,6 +13924,7 @@ async function processChats(chats, keys) {
                         messageToEdit.message = newText;
                         messageToEdit.edited = 1;
                         messageToEdit.edited_timestamp = tx.timestamp;
+                        newTimestamp = Math.max(newTimestamp, tx.timestamp);
                         syncChatLatestActivityTimestamp(from, contact);
                         // Also update wallet history entry memo if present
                         if (myData?.wallet?.history && Array.isArray(myData.wallet.history)) {
@@ -13859,10 +14054,7 @@ async function processChats(chats, keys) {
                         reactionTxId: txidHex,
                         order: Number(i)
                       });
-                      continue; // reaction control messages update target state instead of adding a chat bubble
-                    }
-
-                    if (reactAction === 'remove') {
+                    } else if (reactAction === 'remove') {
                       const targetReactionTxId = typeof parsedMessage.targetReactionTxId === 'string'
                         ? parsedMessage.targetReactionTxId.trim()
                         : '';
@@ -13875,11 +14067,13 @@ async function processChats(chats, keys) {
                         targetReactionTxId: targetReactionTxId || undefined,
                         order: Number(i)
                       });
-                      continue; // reaction control messages update target state instead of adding a chat bubble
+                    } else {
+                      console.error('Unknown reaction action', reactAction);
+                      continue;
                     }
 
-                    console.error('Unknown reaction action', reactAction);
-                    continue;
+                    newTimestamp = Math.max(newTimestamp, tx.timestamp);
+                    continue; // Apply reaction controls after their target messages are loaded.
                   }
                   // Regular message format processing
                   payload.message = parsedMessage.message;
@@ -13908,7 +14102,15 @@ async function processChats(chats, keys) {
           }
           
           if (payload.senderInfo && !mine){
-            contact.senderInfo = cleanSenderInfo(payload.senderInfo)
+            const senderInfo = cleanSenderInfo(payload.senderInfo);
+            if (!contact.username) {
+              const username = await chatsScreen.verifySyncUsername(senderInfo.username, tx.from, txidHex);
+              if (!myAccount) return;
+              if (!username) continue;
+              contact.username = username;
+            }
+            senderInfo.username = contact.username;
+            contact.senderInfo = senderInfo;
             delete payload.senderInfo;
             if (contact.senderInfo.avatarId && contact.senderInfo.avatarKey && contact.avatarId !== contact.senderInfo.avatarId) {
               const { avatarId, avatarKey } = contact.senderInfo;
@@ -13918,6 +14120,7 @@ async function processChats(chats, keys) {
                   try {
                     // Save blob under the server-provided avatar id
                     await contactAvatarCache.save(avatarId, blob, avatarOwner);
+                    if (!myAccount) return;
                     contact.avatarId = avatarId;
                     contact.hasAvatar = true;
                     // If contact provided a new avatar, prefer their sent avatar
@@ -13939,21 +14142,9 @@ async function processChats(chats, keys) {
                 })
                 .catch(err => console.warn('Failed to download avatar:', err));
             }
-            if (contact.username) {
-              // if we already have the username, we can use it
-              contact.senderInfo.username = contact.username;
-            } else if (contact.senderInfo.username) {
-              const verifiedUsername = await getVerifiedUsername(contact.senderInfo.username, tx.from, getUsernameAddress);
-              if (!verifiedUsername) {
-                console.error(`Username: ${contact.senderInfo.username} does not match address ${tx.from}`);
-                continue;
-              }
-              contact.username = verifiedUsername;
-            } else {
-              console.error(`Username not provided in senderInfo.`)
-              continue
-            }
           }
+          // The message passed its checks, including any required username lookup.
+          newTimestamp = Math.max(newTimestamp, tx.timestamp);
           if (payload.type === EVM_CHAT_MESSAGE_TYPE) {
             // A queried message proves Liberdus delivery, not EVM settlement.
             payload.paymentMessageConfirmed = true;
@@ -14066,6 +14257,7 @@ async function processChats(chats, keys) {
           }
           else if (payload.encrypted) {
             await ensureContactKeys(from);
+            if (!myAccount) return;
             if (!myData.contacts[from]?.public) {
               console.warn(`no public key found for sender ${sender}`);
               continue;
@@ -14090,7 +14282,15 @@ async function processChats(chats, keys) {
           }
 
           if (payload.senderInfo && !mine) {
-            contact.senderInfo = cleanSenderInfo(payload.senderInfo);
+            const senderInfo = cleanSenderInfo(payload.senderInfo);
+            if (!contact.username) {
+              const username = await chatsScreen.verifySyncUsername(senderInfo.username, tx.from, txidHex);
+              if (!myAccount) return;
+              if (!username) continue;
+              contact.username = username;
+            }
+            senderInfo.username = contact.username;
+            contact.senderInfo = senderInfo;
             delete payload.senderInfo;
             if (contact.senderInfo.avatarId && contact.senderInfo.avatarKey && contact.avatarId !== contact.senderInfo.avatarId) {
               const { avatarId, avatarKey } = contact.senderInfo;
@@ -14099,6 +14299,7 @@ async function processChats(chats, keys) {
                 .then(async blob => {
                   try {
                     await contactAvatarCache.save(avatarId, blob, avatarOwner);
+                    if (!myAccount) return;
                     contact.avatarId = avatarId;
                     contact.hasAvatar = true;
                     // If contact provided a new avatar, prefer their sent avatar
@@ -14120,22 +14321,9 @@ async function processChats(chats, keys) {
                 })
                 .catch(err => console.warn('Failed to download avatar:', err));
             }
-            if (contact.username) {
-              // if we already have the username, we can use it
-              contact.senderInfo.username = contact.username;
-            } else if (contact.senderInfo.username) {
-              const verifiedUsername = await getVerifiedUsername(contact.senderInfo.username, tx.from, getUsernameAddress);
-              if (!verifiedUsername) {
-                console.error(`Username: ${contact.senderInfo.username} does not match address ${tx.from}`);
-                continue;
-              }
-              contact.username = verifiedUsername;
-            } else {
-              console.error(`Username not provided in senderInfo.`)
-              continue
-            }
           }
 
+          newTimestamp = Math.max(newTimestamp, tx.timestamp);
           // skip if this tx was processed before and is already in the history array;
           //    txs are the same if the history[x].txid is the same as txidHex
           const history = myData.wallet.history;
@@ -14347,9 +14535,7 @@ async function processChats(chats, keys) {
     refreshUpcomingCallsUi();
   }
 
-  // Update the global timestamp AFTER processing all senders
-  if (newTimestamp > 0) {
-    // Update the timestamp
+  if (newTimestamp > (myAccount.chatTimestamp || 0)) {
     myAccount.chatTimestamp = newTimestamp;
   }
   // Save queried messages and their verification work together.
@@ -16966,6 +17152,8 @@ function revalidateButtonStates() {
     createAccountModal.refreshControlStates();
   }
 
+  if (importModal.submitButton) importModal.updateButtonState();
+
   // Check if validator modal is open and refresh it to re-validate all button states
   if (typeof validatorModal !== 'undefined' && validatorModal.isActive()) {
     validatorModal.close();
@@ -17489,7 +17677,7 @@ class RemoveAccountsModal {
   }
 
   sortAccounts(accounts) {
-    const orderedNetids = network.netids || [];
+    const orderedNetids = NetworkConfig.getKnownNetworkIds();
     return accounts.sort((a,b) => {
       const ia = orderedNetids.indexOf(a.netid);
       const ib = orderedNetids.indexOf(b.netid);
@@ -17518,7 +17706,7 @@ class RemoveAccountsModal {
     const accounts = this.sortAccounts(this.getAllAccountsData());
     const groups = this.groupByNetid(accounts);
     this.listContainer.innerHTML = '';
-    const orderedNetids = [...(network.netids || [])];
+    const orderedNetids = NetworkConfig.getKnownNetworkIds();
     // Append unknown netids afterwards
     const unknownNetids = Object.keys(groups).filter(n => !orderedNetids.includes(n)).sort();
     const finalOrder = [...orderedNetids.filter(n => groups[n]), ...unknownNetids];
@@ -18503,9 +18691,10 @@ const backupModal = new BackupAccountModal();
 class RestoreAccountModal {
   constructor() {
     this.developerOptionsEnabled = false;
-    this.netids = []; // Will be populated from network.js
-    this.selectedGoogleDriveFile = null; // Store selected Google Drive file info
-    this.googleDriveFileContent = null; // Store downloaded file content
+    this.validationId = 0;
+    this.submitCoolingDown = false;
+    this.selectedBackup = null;
+    this.encryptedFile = null;
   }
 
   load() {
@@ -18519,13 +18708,17 @@ class RestoreAccountModal {
     this.closeImportForm = document.getElementById('closeImportForm');
     this.importForm = document.getElementById('importForm');
     this.fileInput = document.getElementById('importFile');
+    // Android Downloads can label a genuine .json backup as text or binary.
+    if (/android/i.test(navigator.userAgent)) this.fileInput.removeAttribute('accept');
+    this.fileStatus = document.getElementById('restoreFileStatus');
     this.passwordInput = document.getElementById('importPassword');
-    this.passwordRequired = document.getElementById('importPasswordRequired');
+    this.filePasswordGroup = document.getElementById('restoreFilePasswordGroup');
     this.overwriteAccountsCheckbox = document.getElementById('overwriteAccountsCheckbox');
     this.backupAccountLockGroup = document.getElementById('backupAccountLockGroup');
     this.backupAccountLock = document.getElementById('backupAccountLock');
     this.developerOptionsSection = document.getElementById('developerOptionsSection');
     this.submitButton = document.getElementById('restoreSubmitButton');
+    this.reviewDialog = document.getElementById('restoreReviewDialog');
 
     // Google Drive elements
     this.sourceLocationSelect = document.getElementById('restoreSourceLocation');
@@ -18546,7 +18739,10 @@ class RestoreAccountModal {
     this.importForm.addEventListener('submit', withButtonCooldown(
       this.submitButton,
       BUTTON_COOLDOWN_MS,
-      () => this.updateButtonState(),
+      () => {
+        this.submitCoolingDown = false;
+        this.updateButtonState();
+      },
       (event) => this.handleSubmit(event)
     ));
 
@@ -18556,21 +18752,17 @@ class RestoreAccountModal {
     this.setupMutualExclusion(this.oldStringSelect, this.oldStringCustom);
     this.setupMutualExclusion(this.newStringSelect, this.newStringCustom);
     
-    // Add listeners to extract netids from selected file
-    this.fileInput.addEventListener('change', () => {
-      this.extractNetids();
-      this.updateButtonState();
-    });
-    this.debouncedExtractNetids = debounce(() => this.extractNetids(), 500);
-    this.passwordInput.addEventListener('input', () => {
-      this.debouncedExtractNetids();
+    this.fileInput.addEventListener('change', () => this.selectLocalFile());
+    this.passwordInput.addEventListener('input', () => this.resetFileValidation());
+    this.backupAccountLock.addEventListener('input', () => {
+      this.validationId++;
       this.updateButtonState();
     });
 
     // Google Drive event listeners
     this.sourceLocationSelect.addEventListener('change', () => this.handleSourceLocationChange());
     this.pickGoogleDriveFileBtn.addEventListener('click', () => this.openGoogleDrivePicker());
-    this.clearGoogleDriveFileBtn.addEventListener('click', () => this.clearSelectedGoogleDriveFile());
+    this.clearGoogleDriveFileBtn.addEventListener('click', () => this.clearFileSelection());
     this.closePickerBtn.addEventListener('click', () => this.closeGoogleDrivePicker());
 
     // Reset form state
@@ -18596,10 +18788,6 @@ class RestoreAccountModal {
   }
 
   open() {
-    // reset any backup lock UI
-    this.resetBackupLockPrompt();
-
-    // clear and show modal
     this.clearForm();
     openModal(this.modal);
   }
@@ -18625,44 +18813,37 @@ class RestoreAccountModal {
     this.googleDriveFileGroup.style.display = isGoogleDrive ? 'block' : 'none';
     
     // Clear selections when switching
-    if (isGoogleDrive) {
-      this.fileInput.value = '';
-    } else {
-      this.clearSelectedGoogleDriveFile();
-    }
-    
-    // Update password required indicator
-    if (this.passwordRequired) {
-      this.passwordRequired.style.display = isGoogleDrive ? 'inline' : 'none';
-    }
-    
-    this.updateButtonState();
+    if (isGoogleDrive) this.fileInput.value = '';
+    this.closeGoogleDrivePicker();
+    this.clearFileSelection();
   }
 
   // Update the submit button state based on form validity
   updateButtonState() {
-    const isGoogleDrive = this.sourceLocationSelect.value === 'google-drive';
-    let isValid = false;
-    
-    if (isGoogleDrive) {
-      // Google Drive: require file selection and password
-      const hasFile = this.selectedGoogleDriveFile !== null;
-      const hasPassword = this.passwordInput.value.trim().length > 0;
-      isValid = hasFile && hasPassword;
-    } else {
-      // Local: require file selection, password optional
-      isValid = this.fileInput.files && this.fileInput.files.length > 0;
-    }
-    
-    this.submitButton.disabled = !isValid;
+    const hasFile = this.selectedBackup ? this.selectedBackup.entries.length > 0 : this.encryptedFile !== null;
+    const needsFilePassword = !this.filePasswordGroup.hidden && !this.passwordInput.value;
+    const needsAccountPassword = this.backupAccountLockGroup.style.display !== 'none' && !this.backupAccountLock.value;
+    this.submitButton.disabled = this.submitCoolingDown || !hasFile || needsFilePassword || needsAccountPassword;
+  }
+
+  resetFileValidation() {
+    this.validationId++;
+    if (this.reviewDialog.open) this.reviewDialog.close('cancel');
+    this.selectedBackup = null;
+    this.fileStatus.textContent = '';
+    this.resetBackupLockPrompt();
+    this.removeFileInjectedNetids();
+    this.updateButtonState();
   }
 
   // Open Google Drive file picker
   async openGoogleDrivePicker() {
+    const requestId = ++this.validationId;
     try {
       // Start OAuth flow using the backup modal's auth method
       showToast('Approve Drive access in the Google window.', 3000, 'info');
       const tokenData = await backupModal.startGoogleDriveAuth();
+      if (requestId !== this.validationId) return;
       
       // Show picker modal and load files
       openModal(this.pickerModal);
@@ -18671,15 +18852,16 @@ class RestoreAccountModal {
       this.pickerEmpty.style.display = 'none';
       
       // List files from backup folder
-      await this.loadGoogleDriveFiles(tokenData);
+      await this.loadGoogleDriveFiles(tokenData, requestId);
     } catch (error) {
+      if (requestId !== this.validationId) return;
       console.error('Google Drive authentication failed:', error);
       showToast(error.message || 'Authentication failed.', 0, 'error');
     }
   }
 
   // Load files from Google Drive backup folder
-  async loadGoogleDriveFiles(tokenData) {
+  async loadGoogleDriveFiles(tokenData, requestId) {
     try {
       const folderName = network.googleDrive.backupFolder;
       
@@ -18703,6 +18885,7 @@ class RestoreAccountModal {
       }
       
       const folderData = await folderRes.json();
+      if (requestId !== this.validationId) return;
       
       if (!folderData.files || folderData.files.length === 0) {
         // No backup folder found
@@ -18734,6 +18917,7 @@ class RestoreAccountModal {
       }
       
       const filesData = await filesRes.json();
+      if (requestId !== this.validationId) return;
       
       this.pickerLoading.style.display = 'none';
       
@@ -18747,6 +18931,7 @@ class RestoreAccountModal {
       this.pickerFileList.style.display = 'block';
       
     } catch (error) {
+      if (requestId !== this.validationId) return;
       console.error('Failed to load Google Drive files:', error);
       showToast('Failed to load files from Google Drive.', 0, 'error');
       this.closeGoogleDrivePicker();
@@ -18779,6 +18964,7 @@ class RestoreAccountModal {
 
   // Select a file from Google Drive
   async selectGoogleDriveFile(file, tokenData) {
+    const requestId = ++this.validationId;
     try {
       showToast('Downloading backup file...', 2000, 'info');
       
@@ -18797,133 +18983,124 @@ class RestoreAccountModal {
       }
       
       const fileContent = await downloadRes.text();
-      
-      // Store file info and content
-      this.selectedGoogleDriveFile = file;
-      this.googleDriveFileContent = fileContent;
-      
-      // Update UI
-      this.selectedGoogleDriveFileDisplay.style.display = 'flex';
-      this.selectedGoogleDriveFileDisplay.querySelector('.selected-file-name').textContent = file.name;
-      
-      // Close picker and update button state
+      if (requestId !== this.validationId) return;
       this.closeGoogleDrivePicker();
+      this.clearFileSelection();
+      this.encryptedFile = fileContent.trim();
+      this.selectedGoogleDriveFileDisplay.querySelector('.selected-file-name').textContent = file.name;
+      this.selectedGoogleDriveFileDisplay.style.display = 'flex';
+      this.filePasswordGroup.hidden = false;
       this.updateButtonState();
-      
-      // Try to extract netids from the downloaded content
-      this.extractNetids();
-      
-      showToast('Backup file selected.', 2000, 'success');
     } catch (error) {
+      if (requestId !== this.validationId) return;
       console.error('Failed to download file:', error);
       showToast('Failed to download file from Google Drive.', 0, 'error');
     }
   }
 
-  // Extract netids from file content and add to dropdowns
-  async extractNetids() {
-    // Get content from Google Drive or local file
-    let content;
-    if (this.googleDriveFileContent) {
-      content = this.googleDriveFileContent;
-    } else {
-      const file = this.fileInput.files[0];
-      if (!file) {
-        this.resetBackupLockPrompt();
-        this.removeFileInjectedNetids();
-        return;
-      }
-      content = await file.text();
-    }
-    
+  async selectLocalFile() {
+    this.clearFileSelection();
+    const validationId = this.validationId;
+    const file = this.fileInput.files[0];
+    if (!file) return;
+
     try {
-      // Try to decrypt if encrypted
-      // manual scan using regex: find first non-whitespace char
-      const m = /\S/.exec(content);
-      const firstNonWs = m ? m[0] : '';
-      if (firstNonWs !== '{') {
-        const password = this.passwordInput.value.trim();
-        if (!password) {
-          this.resetBackupLockPrompt();
-          return;
-        }
-        try {
-          content = decryptData(content, password);
-        } catch (error) {
-          this.resetBackupLockPrompt();
-          return;
-        }
-      }
-      
-      const data = parse(content);
-      
-      const entries = this.getBackupAccountEntries(data, this.parseBackupAccountsRegistry(data));
-      const requiresBackupPassword = data.lock && entries.length && !this.getReusableBackupKey(data, entries);
-      if (requiresBackupPassword) {
-        this.backupAccountLockGroup.style.display = 'block';
+      const content = (await file.text()).trim();
+      if (validationId !== this.validationId) return;
+      if (RestoreAccountModal.isBackupCiphertext(content)) {
+        this.encryptedFile = content;
+        this.filePasswordGroup.hidden = false;
       } else {
-        this.resetBackupLockPrompt();
+        this.readBackup(content);
       }
-      
-      const netids = new Set();
-      
-      // Extract netids from localStorage keys (username_netid format)
-      Object.keys(data).forEach(key => {
-        if (key.includes('_') && key !== 'accounts' && key !== 'version') {
-          const parts = key.split('_');
-          if (parts.length >= 2) {
-            const possibleNetid = parts[parts.length - 1];
-            if (possibleNetid.length === 64 && /^[a-f0-9]+$/.test(possibleNetid)) {
-              netids.add(possibleNetid);
-            }
-          }
-        }
-      });
-      
-      // Add new netids to dropdowns
-      this.removeFileInjectedNetids();
-      const existing = Array.from(this.oldStringSelect.options).map(opt => opt.value);
-      [...netids].filter(netid => !existing.includes(netid)).forEach(netid => {
-        const label = `${netid} (from file)`;
-        const oldOption = new Option(label, netid);
-        oldOption.dataset.source = 'file';
-        this.oldStringSelect.add(oldOption);
-        const newOption = new Option(label, netid);
-        newOption.dataset.source = 'file';
-        this.newStringSelect.add(newOption);
-      });
-      
     } catch (error) {
-      this.resetBackupLockPrompt();
+      if (validationId !== this.validationId) return;
+      this.fileStatus.textContent = error.message;
     }
+    this.updateButtonState();
   }
 
-  // Clear selected Google Drive file
-  clearSelectedGoogleDriveFile() {
-    this.selectedGoogleDriveFile = null;
-    this.googleDriveFileContent = null;
+  readBackup(content) {
+    const backup = this.parseBackupFile(content);
+    const { entries, skipped } = this.getBackupAccountEntries(backup);
+    this.selectedBackup = { data: backup, entries, skipped };
+    if (!entries.length) {
+      this.showUnavailableAccounts(skipped);
+      return;
+    }
+    if (backup.lock && !this.getReusableBackupKey(backup, entries)) {
+      this.backupAccountLockGroup.style.display = 'block';
+    } else {
+      this.resetBackupLockPrompt();
+    }
+    const existing = new Set(Array.from(this.oldStringSelect.options, option => option.value));
+    for (const { netid } of entries) {
+      if (existing.has(netid)) continue;
+      existing.add(netid);
+      for (const select of [this.oldStringSelect, this.newStringSelect]) {
+        const option = new Option(`${netid} (from file)`, netid);
+        option.dataset.source = 'file';
+        select.add(option);
+      }
+    }
+    PopupSelect.syncAll(this.importForm);
+  }
+
+  static invalidBackup() {
+    return new Error('This file isn’t a Liberdus account backup.');
+  }
+
+  static isBackupCiphertext(value) {
+    // Base64 of the 24-byte nonce, ciphertext and 16-byte authentication tag.
+    return typeof value === 'string' && value.length >= 56 && value.length % 4 === 0
+      && /^[A-Za-z0-9+/]+={0,2}$/.test(value);
+  }
+
+  decryptFile(content, password) {
+    if (!password) throw new Error('Enter the file password to check this backup.');
+    const plaintext = decryptData(content, password);
+    if (plaintext === null) throw new Error('Unable to decrypt the backup. Check the file password.');
+    return plaintext;
+  }
+
+  parseBackupFile(text) {
+    let data;
+    try {
+      data = parse(text);
+    } catch {
+      throw RestoreAccountModal.invalidBackup();
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw RestoreAccountModal.invalidBackup();
+    if (data.account) {
+      // Older single-account files contain the account state directly.
+      return { [`${data.account.username}_${data.account.netid}`]: stringify(data) };
+    }
+    return data;
+  }
+
+  clearFileSelection() {
+    this.encryptedFile = null;
+    this.passwordInput.value = '';
+    this.filePasswordGroup.hidden = true;
     this.selectedGoogleDriveFileDisplay.style.display = 'none';
     this.selectedGoogleDriveFileDisplay.querySelector('.selected-file-name').textContent = '';
-    this.removeFileInjectedNetids();
-    this.resetBackupLockPrompt();
-    this.updateButtonState();
+    this.resetFileValidation();
   }
 
   // Close the Google Drive picker modal
   closeGoogleDrivePicker() {
+    this.validationId++;
     this.pickerModal.classList.remove('active');
     this.pickerFileList.innerHTML = '';
   }
 
   // populate the netid dropdowns
   populateNetidDropdowns() {
-    // get all netids from network.js
-    const allNetids = [...new Set([network.netid, ...(network?.netids || [])])]; // Remove duplicates with Set
-    // remove any null or undefined netids
-    allNetids.filter(Boolean).forEach(netid => {
+    const netids = new Set([network.netid, ...NetworkConfig.getKnownNetworkIds()]);
+    for (const netid of netids) {
       this.oldStringSelect.add(new Option(netid, netid));
       this.newStringSelect.add(new Option(netid, netid));
-    });
+    }
   }
 
   // get the string substitution
@@ -18960,77 +19137,86 @@ class RestoreAccountModal {
     return modifiedContent;
   }
 
-  /**
-   * Merge accounts from a parsed backup object into localStorage without removing any existing unrelated keys.
-   * @param {Object} backupData Parsed JSON object produced from the backup file contents.
-   * @returns {number|false} Number of accounts stored, or false if the merge was aborted.
-   */
-  async mergeBackupAccountsToLocal(backupData) {
-    const overwrite = this.overwriteAccountsCheckbox?.checked;
-    const backupAccountsRegistry = this.parseBackupAccountsRegistry(backupData);
-    const backupAccountEntries = this.getBackupAccountEntries(backupData, backupAccountsRegistry);
-    let backupEncKey = backupData.lock ? this.getReusableBackupKey(backupData, backupAccountEntries) : null;
-
-    if (backupData.lock && backupAccountEntries.length && !backupEncKey) {
-      this.backupAccountLockGroup.style.display = 'block';
-      const password = this.backupAccountLock.value || '';
-      if (!password) {
-        showToast('Backup password required to unlock accounts in the backup file', 0, 'error');
-        return false;
+  async prepareRestore() {
+    if (!this.selectedBackup && this.encryptedFile !== null) {
+      this.fileStatus.textContent = '';
+      try {
+        this.readBackup(this.decryptFile(this.encryptedFile, this.passwordInput.value));
+      } catch (error) {
+        this.fileStatus.textContent = error.message;
+        return;
       }
-      backupEncKey = await passwordToKey(password + 'liberdusData');
-      if (!backupAccountEntries.some(({ key }) => this.tryDecryptBackupAccount(backupData[key], backupEncKey) !== null)) {
-        showToast('Invalid backup password', 0, 'error');
-        return false;
+      if (this.backupAccountLockGroup.style.display !== 'none') {
+        this.backupAccountLock.focus();
+        return;
       }
     }
+    if (!this.selectedBackup?.entries.length) return;
+    let { data: backupData, entries, skipped } = this.selectedBackup;
+    const isDrive = this.sourceLocationSelect.value === 'google-drive';
+    const overwrite = this.overwriteAccountsCheckbox.checked;
+    const validationId = this.validationId;
+    let backupEncKey = null;
+    if (backupData.lock) {
+      backupEncKey = this.getReusableBackupKey(backupData, entries);
+      if (!backupEncKey) {
+        const password = this.backupAccountLock.value;
+        if (!password) throw new Error('Enter the backup account password.');
+        backupEncKey = await passwordToKey(password + 'liberdusData');
+        if (validationId !== this.validationId || password !== this.backupAccountLock.value) return;
+        if (isDrive && !entries.some(({ key }) => this.tryDecryptBackupAccount(backupData[key], backupEncKey) !== null)) {
+          // The lock verifier distinguishes a wrong password from a backup with only damaged records.
+          const passwordMatches = await lockModal.verifyPassword(password, backupData.lock);
+          if (validationId !== this.validationId || password !== this.backupAccountLock.value) return;
+          if (!passwordMatches) throw new Error('Unable to unlock the backup. Check the backup account password.');
+        }
+      }
+      ({ entries, skipped } = this.getBackupAccountEntries(backupData, backupEncKey));
+    }
 
+    const substitution = this.getStringSubstitution();
+    if (substitution) {
+      const unlocked = { _avatars: backupData._avatars, _thumbnails: backupData._thumbnails };
+      for (const { key, plaintext } of entries) unlocked[key] = plaintext;
+      backupData = parse(this.performStringSubstitution(stringify(unlocked), substitution));
+      const remapped = this.getBackupAccountEntries(backupData);
+      entries = remapped.entries;
+      skipped = skipped.concat(remapped.skipped);
+      backupEncKey = null;
+    }
+
+    if (isDrive && !overwrite) {
+      skipped = [...skipped];
+      entries = entries.filter(entry => {
+        if (localStorage.getItem(entry.key) === null) return true;
+        skipped.push(this.describeSkippedRecord(entry, 'Already on this device.'));
+        return;
+      });
+    }
+    if (!entries.length) {
+      this.showUnavailableAccounts(skipped);
+      return;
+    }
+    return { backupData, entries, skipped, overwrite, backupEncKey };
+  }
+
+  async mergeBackupAccountsToLocal({ backupData, entries, skipped, overwrite, backupEncKey }) {
     const localEncKey = localStorage.lock && !unlockModal.isLocked() ? lockModal.encKey : null;
-    // Iterate over account payloads and copy account entries.
-    const restoredAccountKeys = new Set();
-    for (const { key, username, netid, registryAccount } of backupAccountEntries) {
+    if (localStorage.lock && !localEncKey) throw new Error('Please unlock your local accounts before importing.');
 
-      const localKey = `${username}_${netid}`;
-      const exists = localStorage.getItem(localKey) !== null;
-      if (exists && !overwrite) {
-        // skip when not overwriting
+    const restoredAccountKeys = new Set();
+    for (const { key, username, netid, plaintext, address } of entries) {
+      if (localStorage.getItem(key) !== null && !overwrite) {
         showToast(`Account ${username} on ${netid.slice(0, 6)}... already exists. Not overwriting.`, 3000, 'warning');
         continue;
       }
-
-      const value = backupData[key];
-      const decryptedAccount = backupData.lock ? this.tryDecryptBackupAccount(value, backupEncKey) : value;
-      if (decryptedAccount === null) {
-        showToast(`Failed to decrypt account ${username} on ${netid}. Skipping.`, 0, 'error');
-        continue;
+      let value = plaintext;
+      if (localEncKey) {
+        value = localEncKey === backupEncKey ? backupData[key] : encryptData(plaintext, localEncKey, true);
       }
-
-      let finalValue = decryptedAccount;
-      if (localStorage.lock) {
-        if (!localEncKey) {
-          showToast('Local lock is set but unlock state is missing. Please unlock before importing.', 0, 'error');
-          return false;
-        }
-        if (backupEncKey === localEncKey) {
-          finalValue = value;
-        } else {
-          try {
-            finalValue = encryptData(decryptedAccount, localEncKey, true);
-          } catch (e) {
-            showToast(`Failed to re-encrypt account ${username} on ${netid}. Skipping.`, 0, 'error');
-            continue;
-          }
-        }
-      }
-
-      localStorage.setItem(localKey, finalValue);
-      restoredAccountKeys.add(localKey);
-
-      if (decryptedAccount) {
-        this.updateAccountRegistryAddress(netid, username, decryptedAccount);
-      } else if (registryAccount?.address) {
-        this.updateAccountRegistryFromBackup(netid, username, registryAccount);
-      }
+      localStorage.setItem(key, value);
+      this.updateAccountRegistryAddress(netid, username, address);
+      restoredAccountKeys.add(key);
     }
 
     const acceptedOwnerKeys = [...restoredAccountKeys];
@@ -19053,83 +19239,42 @@ class RestoreAccountModal {
       }
     }
 
-    return restoredAccountKeys.size;
+    const restored = restoredAccountKeys.size;
+    return { restored, skipped: skipped.length + (entries.length - restored) };
+  }
+
+  async withRestoreProgress(message, work) {
+    const validationId = this.validationId;
+    const toastId = showToast(message, 0, 'loading', false, { dedupe: false, className: 'restore-progress' });
+    try {
+      // showToast reveals the spinner on a timer. Paint it before synchronous decryption or storage writes.
+      await waitForPaint(20);
+      if (validationId !== this.validationId) return;
+      return await work();
+    } finally {
+      hideToast(toastId);
+    }
   }
 
   async handleSubmit(event) {
     event.preventDefault();
 
-    const isGoogleDrive = this.sourceLocationSelect.value === 'google-drive';
-
+    this.submitCoolingDown = true;
+    const validationId = this.validationId;
     try {
-      let fileContent;
-      
-      if (isGoogleDrive) {
-        // Use downloaded Google Drive file content
-        if (!this.googleDriveFileContent) {
-          showToast('Please select a file from Google Drive', 0, 'error');
-          return;
-        }
-        fileContent = this.googleDriveFileContent;
-      } else {
-        // Read the local file
-        const file = this.fileInput.files[0];
-        if (!file) {
-          showToast('Please select a file', 0, 'error');
-          return;
-        }
-        fileContent = await file.text();
-      }
-      
-      // Manual scan using regex: find first non-whitespace char
-      const m = /\S/.exec(fileContent);
-      const firstNonWs = m ? m[0] : '';
-      const isNotEncryptedData = firstNonWs === '{';
-
-      // Check if data is encrypted and decrypt if necessary
-      if (!isNotEncryptedData) {
-        if (!this.passwordInput.value.trim()) {
-          showToast('Password required for encrypted data', 0, 'error');
-          return;
-        }
-        fileContent = decryptData(fileContent, this.passwordInput.value.trim());
-        if (fileContent == null) {
-          throw '';
-        }
-      }
-
-      // Apply string substitution if developer options are enabled
-      const substitution = this.getStringSubstitution();
-      if (substitution) {
-        fileContent = this.performStringSubstitution(fileContent, substitution);
-      }
-
-      // We first parse to jsonData so that if the parse does not work we don't destroy myData
-      let backupData = parse(fileContent);
-
-      // Instead of clearing localStorage, we'll merge accounts from backup into localStorage
-      // Ask for confirmation (previous behavior warned about clearing; keep a similar warning)
-      const confirmed = confirm('⚠️ WARNING: This will import all accounts from the backup file.\n\nExisting local accounts will not be removed. If "Overwrite existing accounts" is checked, accounts with the same username and netid will be replaced.\n\nIt is recommended to backup your current data before proceeding.\n\nDo you want to continue with the restore?');
-
-      if (!confirmed) {
+      const plan = await this.withRestoreProgress('Checking backup...', () => this.prepareRestore());
+      if (!plan || validationId !== this.validationId) return;
+      const confirmed = plan.skipped.length
+        ? await this.confirmPartialRestore(plan.entries.length, plan.skipped, plan.overwrite)
+        : confirm('⚠️ WARNING: This will import all accounts from the backup file.\n\nExisting local accounts will not be removed. If "Overwrite existing accounts" is checked, accounts with the same username and netid will be replaced.\n\nIt is recommended to backup your current data before proceeding.\n\nDo you want to continue with the restore?');
+      if (!confirmed || validationId !== this.validationId) {
         showToast('Restore cancelled by user', 2000, 'info');
         return;
       }
-
-      // backwards compatibility for old single account export
-      if (typeof backupData === 'object' && 'account' in backupData) {
-        const username = backupData.account.username;
-        const netid = backupData.account.netid;
-        backupData = {
-          [`${username}_${netid}`]: stringify(backupData)
-        };
-      }
-
-      // Merge and abort if merge failed
-      const restoredCount = await this.mergeBackupAccountsToLocal(backupData);
-      if (restoredCount === false) {
-        return; // merge failed — keep modal open and do not proceed to reset/close
-      }
+      const result = await this.withRestoreProgress('Restoring accounts...', () => this.mergeBackupAccountsToLocal(plan));
+      if (!result) return;
+      const { restored, skipped } = result;
+      const skippedSummary = this.sourceLocationSelect.value === 'google-drive' ? `, ${skipped} skipped` : '';
       clearMyData(); // Prevent stale signed-in state from saving over restored localStorage before refresh.
       let successToastId;
       const refreshAfterRestoreToast = () => {
@@ -19146,7 +19291,7 @@ class RestoreAccountModal {
         hideToast(successToastId);
       }
       successToastId = showToast(
-        `${restoredCount} account${restoredCount === 1 ? '' : 's'} restored`,
+        `${restored} account${restored === 1 ? '' : 's'} restored${skippedSummary}`,
         0,
         'success',
         false,
@@ -19162,7 +19307,6 @@ class RestoreAccountModal {
 
   clearForm() {
     this.fileInput.value = '';
-    this.passwordInput.value = '';
     this.developerOptionsToggle.checked = false;
     this.oldStringCustom.value = '';
     this.newStringCustom.value = '';
@@ -19174,11 +19318,7 @@ class RestoreAccountModal {
     this.oldStringSelect.length = 1;
     this.newStringSelect.length = 1;
     this.populateNetidDropdowns();
-    this.resetBackupLockPrompt();
-    
-    // Reset Google Drive state
     this.sourceLocationSelect.value = 'local';
-    this.clearSelectedGoogleDriveFile();
     this.handleSourceLocationChange();
     PopupSelect.syncAll(this.importForm);
   }
@@ -19205,18 +19345,6 @@ class RestoreAccountModal {
     PopupSelect.syncAll(this.importForm);
   }
 
-  parseBackupAccountsRegistry(backupData) {
-    try {
-      if (!backupData?.accounts) return { netids: {} };
-      const registry = typeof backupData.accounts === 'string'
-        ? parse(backupData.accounts)
-        : backupData.accounts;
-      return registry && typeof registry === 'object' ? registry : { netids: {} };
-    } catch (e) {
-      return { netids: {} };
-    }
-  }
-
   parseBackupAccountKey(key) {
     const parts = key.split('_');
     if (parts.length !== 2) return null;
@@ -19229,70 +19357,99 @@ class RestoreAccountModal {
     return { username, netid };
   }
 
-  getBackupAccountEntries(backupData, backupAccountsRegistry) {
-    const registryNetids = backupAccountsRegistry?.netids || {};
+  getBackupAccountEntries(backupData, backupEncKey = null) {
     const entries = [];
-    const queuedKeys = new Set();
-
-    Object.keys(registryNetids).forEach(netid => {
-      const usernames = registryNetids[netid]?.usernames || {};
-      Object.keys(usernames).forEach(username => {
-        const key = `${username}_${netid}`;
-        if (!Object.prototype.hasOwnProperty.call(backupData, key)) return;
-        const parsedKey = this.parseBackupAccountKey(key);
-        if (!parsedKey) return;
-
-        queuedKeys.add(key);
-        entries.push({
-          key,
-          username,
-          netid,
-          registryAccount: usernames[username]
-        });
-      });
-    });
-
-    Object.keys(backupData).forEach(key => {
-      if (queuedKeys.has(key)) return;
-
-      const parsedKey = this.parseBackupAccountKey(key);
-      if (!parsedKey) return;
-
-      queuedKeys.add(key);
-      entries.push({
-        key,
-        username: parsedKey.username,
-        netid: parsedKey.netid,
-        registryAccount: registryNetids[parsedKey.netid]?.usernames?.[parsedKey.username]
-      });
-    });
-
-    return entries;
+    const skipped = [];
+    const isDrive = this.sourceLocationSelect.value === 'google-drive';
+    for (const [key, value] of Object.entries(backupData)) {
+      const identity = this.parseBackupAccountKey(key);
+      if (!identity) continue;
+      // All-account exports also include the per-network client version.
+      if (identity.username === 'version' && typeof value === 'string' && /^[0-9.]+$/.test(value.trim())) continue;
+      const entry = { key, ...identity, number: entries.length + skipped.length + 1 };
+      try {
+        if (backupData.lock && !RestoreAccountModal.isBackupCiphertext(value)) {
+          throw new Error('Expected an encrypted account record.');
+        }
+        if (!backupData.lock || backupEncKey) {
+          entry.plaintext = backupEncKey ? this.tryDecryptBackupAccount(value, backupEncKey) : value;
+          if (backupEncKey && entry.plaintext === null) {
+            throw new Error('Unable to unlock this record with the backup account password.');
+          }
+          entry.address = this.getBackupAddress(entry);
+        }
+        entries.push(entry);
+      } catch (error) {
+        if (!isDrive) {
+          if (backupEncKey && entry.plaintext === null) throw new Error('Unable to unlock the backup. Check the backup account password.');
+          throw RestoreAccountModal.invalidBackup();
+        }
+        skipped.push(this.describeSkippedRecord(entry, error.message));
+      }
+    }
+    if (!isDrive && !entries.length) throw RestoreAccountModal.invalidBackup();
+    return { entries, skipped };
   }
 
-  extractAddress(maybeJson) {
-    try {
-      const obj = typeof maybeJson === 'string' ? parse(maybeJson) : maybeJson;
-      return obj?.account?.keys?.address || '';
-    } catch (e) {
-      return '';
+  describeSkippedRecord({ username, netid, number }, reason) {
+    const name = username === normalizeUsername(username) ? `${username} (${netid.slice(0, 8)}…)` : `Record ${number}`;
+    return `${name} — ${reason}`;
+  }
+
+  renderSkippedRecords(list, skipped) {
+    list.replaceChildren();
+    for (const description of skipped) {
+      const item = document.createElement('li');
+      item.textContent = description;
+      list.append(item);
     }
   }
 
-  updateAccountRegistryAddress(netid, username, accountData) {
-    const address = this.extractAddress(accountData);
-    if (!address) return;
+  showUnavailableAccounts(skipped) {
+    this.fileStatus.textContent = 'No accounts can be restored. ';
+    if (skipped.length) {
+      const list = document.createElement('ul');
+      this.renderSkippedRecords(list, skipped);
+      this.fileStatus.append(list);
+    } else {
+      this.fileStatus.append('The backup contains no account records.');
+    }
+  }
 
+  confirmPartialRestore(count, skipped, overwrite) {
+    const accounts = `${count} account${count === 1 ? '' : 's'}`;
+    const overwriteMessage = overwrite ? 'Matching accounts on this device will be replaced.' : 'Existing accounts will be kept.';
+    this.reviewDialog.querySelector('#restoreReviewSummary').textContent = `Ready to restore ${accounts}. ${overwriteMessage}`;
+    this.renderSkippedRecords(this.reviewDialog.querySelector('ul'), skipped);
+    this.reviewDialog.querySelector('#confirmPartialRestore').textContent = `Restore ${accounts}`;
+    this.reviewDialog.returnValue = 'cancel';
+    this.reviewDialog.showModal();
+    return new Promise(resolve => this.reviewDialog.addEventListener('close', () => {
+      resolve(this.reviewDialog.returnValue === 'restore');
+    }, { once: true }));
+  }
+
+  getBackupAddress({ plaintext, username, netid }) {
+    let account;
+    try {
+      account = parse(plaintext)?.account;
+    } catch {
+      throw new Error('Unreadable account data.');
+    }
+    if (!account) throw new Error('Missing account details.');
+    if (account.username !== username) throw new Error('Username differs from the stored record.');
+    if (account.netid !== netid) throw new Error('Network ID differs from the stored record.');
+    const address = account.keys?.address;
+    if (typeof address !== 'string' || !/^(?:0x)?[0-9a-f]{40}(?:0{24})?$/i.test(address)) {
+      throw new Error('Missing or invalid account address.');
+    }
+    return address;
+  }
+
+  updateAccountRegistryAddress(netid, username, address) {
     const accountsObj = parse(localStorage.getItem('accounts') || '{"netids":{}}');
     if (!accountsObj.netids[netid]) accountsObj.netids[netid] = { usernames: {} };
     accountsObj.netids[netid].usernames[username] = { address };
-    localStorage.setItem('accounts', stringify(accountsObj));
-  }
-
-  updateAccountRegistryFromBackup(netid, username, registryAccount) {
-    const accountsObj = parse(localStorage.getItem('accounts') || '{"netids":{}}');
-    if (!accountsObj.netids[netid]) accountsObj.netids[netid] = { usernames: {} };
-    accountsObj.netids[netid].usernames[username] = registryAccount;
     localStorage.setItem('accounts', stringify(accountsObj));
   }
 
@@ -21972,8 +22129,7 @@ class ChatModal {
 
     // Add input event listener for message textarea auto-resize
     this.messageInput.addEventListener('input', (e) => {
-      this.messageInput.style.height = '48px';
-      this.messageInput.style.height = Math.min(this.messageInput.scrollHeight, 120) + 'px';
+      this.resizeMessageInput();
 
       const messageText = e.target.value;
       this.revalidateSendButtonState();
@@ -22438,6 +22594,14 @@ class ChatModal {
     }
   }
 
+  resizeMessageInput() {
+    const input = this.messageInput;
+    input.style.height = '';
+    if (input.value) {
+      input.style.height = input.scrollHeight + 'px';
+    }
+  }
+
   /**
    * Opens the chat modal for the given address.
    * @param {string} address - The address of the contact to open the chat modal for.
@@ -22452,7 +22616,7 @@ class ChatModal {
 
     // clear message input
     this.messageInput.value = '';
-    this.messageInput.style.height = '48px';
+    this.resizeMessageInput();
     this.messageByteCounter.style.display = 'none';
     this.clearPendingLocation();
     this.toggleSendButtonVisibility();
@@ -23223,7 +23387,7 @@ class ChatModal {
 
       // Clear input and reset height, and delete any saved draft
            this.messageInput.value = '';
-      this.messageInput.style.height = '48px'; // original height
+      this.resizeMessageInput();
 
       // Hide byte counter
       this.messageByteCounter.style.display = 'none';
@@ -24235,7 +24399,7 @@ class ChatModal {
       if (editInput) editInput.value = '';
       // Clear input text and reset height
       this.messageInput.value = '';
-      this.messageInput.style.height = '48px';
+      this.resizeMessageInput();
       this.messageByteCounter.style.display = 'none';
       // Clear any saved draft
       if (typeof this.debouncedSaveDraft === 'function') {
@@ -25105,7 +25269,7 @@ class ChatModal {
   loadDraft(address) {
     // Always clear the input first
     this.messageInput.value = '';
-    this.messageInput.style.height = '48px';
+    this.resizeMessageInput();
     
     // Clear any existing reply state
     this.cancelReply();
@@ -25121,9 +25285,7 @@ class ChatModal {
     const contact = myData.contacts[address];
     if (contact?.draft) {
       this.messageInput.value = contact.draft;
-      // Trigger resize
-      this.messageInput.style.height = Math.min(this.messageInput.scrollHeight, 120) + 'px';
-      // trigger input event to update the byte counter
+      // Resize and update the composer controls.
       this.messageInput.dispatchEvent(new Event('input'));
     }
     this.toggleSendButtonVisibility();
@@ -26658,7 +26820,7 @@ class ChatModal {
     if (chips.length === 0) return '';
 
     return `
-      <div class="message-reactions" aria-label="Reactions">
+      <div class="message-reactions" role="group" aria-label="Reactions">
         ${chips.join('')}
       </div>
     `;
@@ -26677,7 +26839,6 @@ class ChatModal {
     if (existingContainer) {
       existingContainer.remove();
     }
-    messageEl.classList.remove('has-reactions');
 
     const messageRecord = this.getMessageRecordFromElement(messageEl);
     if (messageRecord && isDeleted(messageRecord)) {
@@ -26687,7 +26848,6 @@ class ChatModal {
     const reactionHtml = this.buildReactionChipsHTML(reactionsForTarget);
     if (!reactionHtml) return;
 
-    messageEl.classList.add('has-reactions');
     messageEl.insertAdjacentHTML('beforeend', reactionHtml);
   }
 
@@ -28145,10 +28305,7 @@ class ChatModal {
       
       // Manually resize textarea after browser has updated layout
       // requestAnimationFrame ensures scrollHeight is accurate
-      requestAnimationFrame(() => {
-        this.messageInput.style.height = '48px';
-        this.messageInput.style.height = Math.min(this.messageInput.scrollHeight, 120) + 'px';
-      });
+      requestAnimationFrame(() => this.resizeMessageInput());
       
       // Toggle button visibility to show send button since input has content
       this.toggleSendButtonVisibility();
@@ -28904,6 +29061,12 @@ class ChatModal {
    * @returns {Promise<void>}
    */
   async handleCallUser() {
+    const meetBaseUrl = NetworkConfig.getMeetBaseUrl();
+    if (!meetBaseUrl) {
+      showToast('Calling is unavailable on this network.', 0, 'error');
+      return;
+    }
+
     try {
       // Synchronous eligibility based on cached value fetched on ChatModal open
       const contact = myData.contacts[this.address] || {};
@@ -28939,7 +29102,9 @@ class ChatModal {
       const randomHex = bin2hex(randomBytes).slice(0, 20);
 
       // Create the Meet URL
-      const callUrl = `${network.meetUrl.replace(/\/+$/, '')}/${randomHex}`;
+      meetBaseUrl.pathname = `${meetBaseUrl.pathname.replace(/\/+$/, '')}/${randomHex}`;
+      meetBaseUrl.hash = '';
+      const callUrl = meetBaseUrl.href;
       
       // Send a call message to the contact with callTime (0 or future timestamp)
       const success = await this.sendCallMessage(callUrl, chosenCallTime);
@@ -33015,10 +33180,7 @@ class FailedMessageMenu {
       
       // Manually resize textarea after browser has updated layout
       // requestAnimationFrame ensures scrollHeight is accurate
-      requestAnimationFrame(() => {
-        chatModal.messageInput.style.height = '48px';
-        chatModal.messageInput.style.height = Math.min(chatModal.messageInput.scrollHeight, 120) + 'px';
-      });
+      requestAnimationFrame(() => chatModal.resizeMessageInput());
       
       chatModal.toggleSendButtonVisibility();
       chatModal.messageInput.focus();
@@ -35872,6 +36034,7 @@ multichain.configure({
     saveState();
   },
   getAccount: () => myAccount,
+  showBetaWarning: () => walletScreen.showAssetBetaWarning('nearBetaWarning', 'NEAR Assets'),
 });
 
 chatPaymentPanel.configure({
@@ -35891,15 +36054,14 @@ chatPaymentPanel.configure({
         .map((contact) => ({ ...contact, displayName: getContactDisplayName(contact) }));
     },
   }),
-  // Whether the receipt can reach them and be paid for, checked fresh: the
-  // toll may be stale when the chat was never opened.
+  // Check whether the Liberdus Intents payment message can reach the recipient
+  // and whether the sender can pay the current toll.
   checkReceiptRecipient: (address, username, isCurrentLookup) =>
     chatModal.checkIntentsPaymentReceipt(address, username, isCurrentLookup),
 });
 
-// The asset screen's activity. Swaps and withdrawals this device placed are
-// kept with the account's own saved state, so a backup carries them; chat
-// payments are read from the conversations that already hold them.
+// Swaps and withdrawals are saved with the account. Liberdus Intents
+// payment messages are read from the conversations that hold them.
 intentsActivity.configure({
   getOrders: () => (Array.isArray(myData?.intentsOrders) ? myData.intentsOrders : []),
   saveOrders: (orders) => {
@@ -36008,6 +36170,7 @@ function removeEvmPayment(record) {
 
 evmAssets.configure({
   getAccount: () => myAccount,
+  showBetaWarning: () => walletScreen.showAssetBetaWarning('evmBetaWarning', 'EVM Assets'),
   lookupUsername: getUsernameAddress,
   createContactAutocomplete: ({ input, list, onSelect }) => new ContactAutocomplete({
     input,
@@ -36187,9 +36350,12 @@ class FailedTransactionModal {
 const failedTransactionModal = new FailedTransactionModal();
 
 class BridgeModal {
-  constructor() {
-    this.direction = 'in'; // 'out' = from Liberdus to external, 'in' = from external to Liberdus
-    this.selectedNetwork = null;
+  static getConfiguredBridges() {
+    if (!Array.isArray(network.bridges)) return [];
+    return network.bridges.filter(bridge =>
+      typeof bridge?.name === 'string' && bridge.name.trim()
+      && typeof bridge.username === 'string' && SendAssetFormModal.USERNAME_PATTERN.test(bridge.username)
+    );
   }
 
   load() {
@@ -36198,7 +36364,7 @@ class BridgeModal {
     this.form = document.getElementById('bridgeForm');
     this.submitButton = this.form.querySelector('button[type="submit"]');
     this.networkSelect = document.getElementById('bridgeNetwork');
-    this.networkSelectGroup = document.querySelector('#bridgeNetwork').closest('.form-group');
+    this.networkSelectGroup = this.networkSelect.closest('.form-group');
     this.directionSelect = document.getElementById('bridgeDirection');
 
     // Add event listeners
@@ -36206,73 +36372,35 @@ class BridgeModal {
     this.form.addEventListener('submit', withButtonCooldown(
       this.submitButton,
       BUTTON_COOLDOWN_MS,
-      null,
+      () => this.handleDirectionChange(),
       (e) => this.handleSubmit(e)
     ));
-    this.networkSelect.addEventListener('change', () => this.updateSelectedNetwork());
     this.directionSelect.addEventListener('change', () => this.handleDirectionChange());
-    
-    // Load bridge networks from network.js
-    this.populateBridgeNetworks();
   }
   
   populateBridgeNetworks() {
-    // Clear existing options
-    this.networkSelect.innerHTML = '';
-    
-    // Check if network.bridges exists
-    if (network && network.bridges && Array.isArray(network.bridges)) {
-      // Add each bridge network as an option
-      network.bridges.forEach((bridge, index) => {
-        const option = document.createElement('option');
-        option.value = index;
-        option.textContent = bridge.name;
-        this.networkSelect.appendChild(option);
-      });
-      
-      // Set default selected network
-      if (network.bridges.length > 0) {
-        this.selectedNetwork = network.bridges[0];
-      }
+    const bridges = BridgeModal.getConfiguredBridges();
+    this.networkSelect.replaceChildren();
+    for (const bridge of bridges) {
+      this.networkSelect.add(new Option(bridge.name, bridge.username));
     }
+    if (bridges.length === 0) {
+      this.networkSelect.add(new Option('No outbound bridge routes available', ''));
+    }
+    this.networkSelect.disabled = bridges.length === 0;
     PopupSelect.sync(this.networkSelect);
   }
   
-  updateSelectedNetwork() {
-    const index = parseInt(this.networkSelect.value);
-    if (network && network.bridges && network.bridges[index]) {
-      this.selectedNetwork = network.bridges[index];
-    }
-  }
-  
   handleDirectionChange() {
-    this.direction = this.directionSelect.value;
-
-    // Show network dropdown only for 'out' direction (Liberdus to external network)
-    if (this.direction === 'out') {
-      this.networkSelectGroup.style.display = 'block';
-    } else {
-      // Hide network dropdown for 'in' direction (external network to Liberdus)
-      this.networkSelectGroup.style.display = 'none';
-    }
+    const isOutbound = this.directionSelect.value === 'out';
+    this.networkSelectGroup.style.display = isOutbound ? 'block' : 'none';
+    this.submitButton.disabled = isOutbound && !this.networkSelect.value;
   }
 
   open() {
     openModal(this.modal);
-    
-    // Reset defaults
-    this.direction = 'in';
-    if (this.directionSelect) {
-      this.directionSelect.value = 'in';
-    }
-    
-    // Ensure networks are populated
+    this.directionSelect.value = 'in';
     this.populateBridgeNetworks();
-    
-    // Update selected network
-    this.updateSelectedNetwork();
-    
-    // Set initial visibility of network dropdown
     this.handleDirectionChange();
     PopupSelect.sync(this.directionSelect);
   }
@@ -36287,23 +36415,19 @@ class BridgeModal {
   
   handleSubmit(event) {
     event.preventDefault();
-    this.direction = this.directionSelect.value;
 
-    if (this.direction === 'out') {
-      // From Liberdus to external network
-      this.openSendAssetModalToBridge();
+    if (this.directionSelect.value === 'out') {
+      const username = this.networkSelect.value;
+      if (username) this.openSendAssetModalToBridge(username);
     } else {
-      // From external network to Liberdus
       this.openBridgePage();
     }
   }
 
-  openSendAssetModalToBridge() {
-    if (!this.selectedNetwork) return;
-    
+  openSendAssetModalToBridge(username) {
     this.close();
     sendAssetFormModal.open();
-    sendAssetFormModal.usernameInput.value = this.selectedNetwork.username;
+    sendAssetFormModal.usernameInput.value = username;
     sendAssetFormModal.usernameInput.dispatchEvent(new Event('input', { bubbles: true }));
   }
   
@@ -36447,10 +36571,9 @@ class MigrateAccountsModal {
     const currentNetId = parameters?.networkId;
     if (!accountsObj.netids || !currentNetId) return false;
 
-    // Loop through all netids except current
+    const knownNetids = NetworkConfig.getKnownNetworkIds();
     for (const netid in accountsObj.netids) {
-      // if netid is the current-netid or not in network.netids, skip
-      if (netid === currentNetId || !network.netids.includes(netid)) continue;
+      if (netid === currentNetId || !knownNetids.includes(netid)) continue;
 
       const usernamesObj = accountsObj.netids[netid]?.usernames;
       if (!usernamesObj) continue;
@@ -36482,10 +36605,9 @@ class MigrateAccountsModal {
       error: []      // error checking username availability
     };
 
-    // Loop through all netids except current
+    const knownNetids = NetworkConfig.getKnownNetworkIds();
     for (const netid in accountsObj.netids) {
-      // if netid is the current netid or not in network.netids, skip
-      if (netid === currentNetId || !network.netids.includes(netid)) continue;
+      if (netid === currentNetId || !knownNetids.includes(netid)) continue;
 
       const usernamesObj = accountsObj.netids[netid]?.usernames;
       if (!usernamesObj) continue;
@@ -36523,10 +36645,10 @@ class MigrateAccountsModal {
 
   // Sort function for accounts - first by netid (using network.netids order), then by username
   sortAccounts = (accounts) => {
+    const knownNetids = NetworkConfig.getKnownNetworkIds();
     return accounts.sort((a, b) => {
-      // First compare by netid order in network.netids
-      const netidIndexA = network.netids.indexOf(a.netid);
-      const netidIndexB = network.netids.indexOf(b.netid);
+      const netidIndexA = knownNetids.indexOf(a.netid);
+      const netidIndexB = knownNetids.indexOf(b.netid);
       if (netidIndexA !== netidIndexB) {
         return netidIndexA - netidIndexB;
       }
@@ -38853,19 +38975,13 @@ function isFaucetAddress(address) {
  * @returns {boolean} - True if contact username matches a bridge username
  */
 function isBridgeContact(contact) {
-  if (!contact || !Array.isArray(network.bridges) || network.bridges.length === 0) {
-    return false;
-  }
+  const { bridges } = network;
+  if (typeof contact?.username !== 'string' || !Array.isArray(bridges)) return false;
 
-  const username = normalizeUsername(contact.username || '');
-  if (!username) {
-    return false;
-  }
-
-  return network.bridges.some((bridge) => {
-    const bridgeUsername = normalizeUsername(bridge?.username || '');
-    return bridgeUsername && bridgeUsername === username;
-  });
+  const username = normalizeUsername(contact.username);
+  return Boolean(username) && bridges.some(bridge =>
+    typeof bridge?.username === 'string' && normalizeUsername(bridge.username) === username
+  );
 }
 
 function isMobile() {
